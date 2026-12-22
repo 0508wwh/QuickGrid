@@ -124,10 +124,13 @@ pub struct LauncherApp {
 }
 
 impl LauncherApp {
-    /// 创建应用并套用浅色主题。
+    /// 创建应用并锁定晴空蓝浅色主题，避免跟随系统深色模式回退到默认深色样式。
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(theme::panel_visuals());
+        let visuals = theme::panel_visuals();
+        cc.egui_ctx.set_theme(egui::ThemePreference::Light);
+        cc.egui_ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, visuals);
         let config = Config::load(&config::config_path());
         let taskbar_watcher = TaskbarLongPressWatcher::start(
             cc.egui_ctx.clone(),
@@ -379,7 +382,7 @@ impl LauncherApp {
         let mut changed = false;
         let mut enter = false;
         let count_pos = ui.horizontal(|ui| {
-            let heading = ui.label(RichText::new(title).strong().size(20.0));
+            let heading = ui.label(RichText::new(title).strong().size(20.0).color(theme::TEXT));
             let count_pos = heading.rect.right_center() + Vec2::new(10.0, 1.0);
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if kind.is_some() {
