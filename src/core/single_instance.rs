@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_APP}
 pub const WM_ACTIVATE_LAUNCHER: u32 = WM_APP + 21;
 
 /// 窗口标题。查找已有实例时使用。
-pub const WINDOW_TITLE: &str = "快捷工具";
+pub const WINDOW_TITLE: &str = "QuickGrid";
 
 /// 持有互斥体直到进程退出。
 pub struct InstanceLock {
@@ -27,7 +27,7 @@ impl Drop for InstanceLock {
 
 /// 取得首实例锁。已被占用时返回 `None`。
 pub fn acquire() -> Option<InstanceLock> {
-    let name = windows::core::w!("Local\\Kuaijie.Launcher.SingleInstance");
+    let name = windows::core::w!("Local\\QuickGrid.Launcher.SingleInstance");
     let handle = unsafe { CreateMutexW(None, true, name).ok()? };
     let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_running {

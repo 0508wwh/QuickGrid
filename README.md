@@ -1,6 +1,6 @@
-# 快捷工具 (Kuaijie)
+# QuickGrid
 
-基于 **Rust + eframe / egui 0.38** 的轻量桌面快捷工具箱，采用「晴空蓝网格」风格，支持全局热键呼出、系统托盘驻留，并内置 **Gemini / Antigravity 代理工具（mihomo TUN 分流）**。
+基于 **Rust + eframe / egui 0.38** 的轻量桌面快捷启动与工具箱，采用「晴空蓝网格」风格，支持全局热键呼出、系统托盘驻留，并内置 **Gemini / Antigravity 代理工具（mihomo TUN 分流）**。
 
 ## 使用
 
@@ -26,7 +26,7 @@
     │   └── widgets.rs             # 通用按钮、状态点、空状态、底栏等控件
     ├── core/                      # 核心基础与系统集成层
     │   ├── mod.rs
-    │   ├── config.rs              # 快捷工具配置 (config.toml)
+    │   ├── config.rs              # 快捷项配置 (config.toml)
     │   ├── hotkey.rs              # 全局热键解析与注册
     │   ├── icon.rs                # 从 Windows Shell 提取程序/文件真实图标
     │   ├── launch.rs              # ShellExecute 打开、提权启动、显示器 DPI
@@ -42,8 +42,8 @@
 
 ## 运行数据目录
 
-- 快捷工具配置与日志：`%APPDATA%\Kuaijie\`
-- 代理工具内核与缓存：`%APPDATA%\Kuaijie\proxy\`（`core\mihomo.exe`、`core\wintun.dll`、`core\config.yaml`、`settings.json`、`sub_cache.yaml`、`userinfo.txt`、`mihomo.log`）
+- 快捷项配置与日志：`%APPDATA%\QuickGrid\`（若本机已有旧版 `%APPDATA%\Kuaijie\` 且未创建新目录，会自动兼容沿用）
+- 代理工具内核与缓存：`%APPDATA%\QuickGrid\proxy\`（`core\mihomo.exe`、`core\wintun.dll`、`core\config.yaml`、`settings.json`、`sub_cache.yaml`、`userinfo.txt`、`mihomo.log`）
 
 > 首次启动时若上述代理文件不存在，会自动从程序同目录的 `data` 目录补齐。
 
@@ -55,4 +55,4 @@ cargo test
 cargo build --release
 ```
 
-产物位于 `target\release\kuaijie.exe`。
+产物位于 `target\release\QuickGrid.exe`。

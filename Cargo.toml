@@ -1,7 +1,11 @@
 [package]
-name = "kuaijie"
+name = "quickgrid"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "QuickGrid"
+path = "src/main.rs"
 
 [build-dependencies]
 embed-resource = "3.0.12"

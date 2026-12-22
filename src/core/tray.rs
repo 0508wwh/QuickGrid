@@ -23,7 +23,7 @@ impl Tray {
             .append(&quit)
             .map_err(|error| format!("无法创建托盘菜单：{error}"))?;
         let icon = TrayIconBuilder::new()
-            .with_tooltip("快捷工具")
+            .with_tooltip("QuickGrid")
             .with_icon(brand_tray_icon())
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)

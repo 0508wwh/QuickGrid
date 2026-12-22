@@ -1,4 +1,4 @@
-//! 快捷工具主窗口：顶部分类导航、快捷网格与内置工具路由。
+//! QuickGrid 主窗口：顶部分类导航、快捷网格与内置工具路由。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -642,7 +642,7 @@ fn drag_bar(ui: &mut egui::Ui) -> (bool, bool) {
     painter.text(
         logo_rect.right_center() + Vec2::new(8.0, 0.0),
         Align2::LEFT_CENTER,
-        "快捷工具",
+        "QuickGrid",
         FontId::proportional(13.0),
         theme::TEXT,
     );

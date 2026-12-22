@@ -1,4 +1,4 @@
-//! 快捷工具：热键呼出面板，集成程序/文件夹/文件快捷启动与内置工具。
+//! QuickGrid：热键呼出面板，集成程序/文件夹/文件快捷启动与内置工具。
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
@@ -20,7 +20,7 @@ fn main() -> eframe::Result {
 
     let (width, height, rgba) = core::icon::brand_icon_rgba();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("快捷工具")
+        .with_title("QuickGrid")
         .with_inner_size([1040.0, 680.0])
         .with_min_inner_size([780.0, 520.0])
         .with_decorations(false)
@@ -28,14 +28,14 @@ fn main() -> eframe::Result {
         .with_visible(true)
         .with_taskbar(true)
         .with_icon(egui::IconData { rgba, width, height })
-        .with_app_id("Kuaijie.Launcher");
+        .with_app_id("QuickGrid.Launcher");
     let options = eframe::NativeOptions {
         viewport,
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "快捷工具",
+        "QuickGrid",
         options,
         Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))),
     )
@@ -52,7 +52,7 @@ fn init_log() {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("kuaijie.log"))
+        .open(dir.join("quickgrid.log"))
         .ok();
     if let Some(mut file) = file {
         let _ = file.write_all(&[0xEF, 0xBB, 0xBF]);

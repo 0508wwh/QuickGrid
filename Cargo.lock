@@ -2097,26 +2097,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kuaijie"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "embed-resource",
- "global-hotkey",
- "known-folders",
- "rfd",
- "serde",
- "serde_json",
- "toml",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "ureq",
- "windows 0.101.0",
-]
-
-[[package]]
 name = "kurbo"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3210,6 +3190,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "quickgrid"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "embed-resource",
+ "global-hotkey",
+ "known-folders",
+ "rfd",
+ "serde",
+ "serde_json",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "ureq",
+ "windows 0.101.0",
 ]
 
 [[package]]

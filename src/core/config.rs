@@ -202,11 +202,19 @@ impl Config {
     }
 }
 
-/// 程序数据目录：`%APPDATA%\Kuaijie`。无法解析时退回当前目录下的 `.kuaijie`。
+/// 程序数据目录：新环境使用 `%APPDATA%\QuickGrid`；若已存在旧版 `%APPDATA%\Kuaijie` 且尚未建立新目录，则自动兼容沿用。
 pub fn data_dir() -> PathBuf {
-    known_folders::get_known_folder_path(known_folders::KnownFolder::RoamingAppData)
-        .map(|path| path.join("Kuaijie"))
-        .unwrap_or_else(|| PathBuf::from(".kuaijie"))
+    let Some(roaming) =
+        known_folders::get_known_folder_path(known_folders::KnownFolder::RoamingAppData)
+    else {
+        return PathBuf::from(".quickgrid");
+    };
+    let primary = roaming.join("QuickGrid");
+    let legacy = roaming.join("Kuaijie");
+    if !primary.exists() && legacy.exists() {
+        return legacy;
+    }
+    primary
 }
 
 /// 配置文件路径。
