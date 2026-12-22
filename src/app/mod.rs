@@ -11,15 +11,18 @@ use eframe::egui::{
 pub mod theme;
 pub mod widgets;
 
-use crate::core::config::{self, Config, Shortcut, ShortcutKind};
+use crate::core::config::{
+    self, Config, Shortcut, ShortcutKind, TriggerMode, MAX_TASKBAR_HOLD_MS, MIN_TASKBAR_HOLD_MS,
+};
 use crate::core::hotkey::HotkeyRegistration;
 use crate::core::icon::IconCache;
 use crate::core::launch;
+use crate::core::taskbar_trigger::TaskbarLongPressWatcher;
 use crate::core::tray::Tray;
 use crate::tools::proxy::ProxyPanel;
 use widgets::{
-    category_chip, empty_state, footer_bar, ghost_bar_button, primary_button, sample_chip,
-    status_dot,
+    category_action_chip, category_chip, empty_state, footer_bar, ghost_bar_button,
+    inline_icon_button, primary_button, sample_chip, secondary_button, status_dot,
 };
 
 /// 顶部导航当前页。
@@ -51,12 +54,43 @@ enum CategoryFilter {
     Named(String),
 }
 
+/// 类别栏内联编辑状态（新建或重命名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CategoryEditor {
+    /// 在指定类型下新建分类。
+    Create {
+        kind: ShortcutKind,
+        draft: String,
+        request_focus: bool,
+    },
+    /// 重命名指定类型下的已有分类。
+    Rename {
+        kind: ShortcutKind,
+        old_name: String,
+        draft: String,
+        request_focus: bool,
+    },
+}
+
+/// 快捷项卡片内联重命名状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TileRename {
+    /// 目标快捷项路径。
+    path: PathBuf,
+    /// 当前名称草稿。
+    draft: String,
+    /// 首帧请求输入焦点。
+    request_focus: bool,
+}
+
 /// 主窗口状态。
 pub struct LauncherApp {
     /// 用户配置。
     config: Config,
     /// 已注册热键。
     hotkey: Option<HotkeyRegistration>,
+    /// 任务栏长按左键监听。
+    taskbar_watcher: TaskbarLongPressWatcher,
     /// 托盘。字段保持存活，避免图标被释放。
     _tray: Option<Tray>,
     /// 顶部导航当前页。
@@ -83,6 +117,10 @@ pub struct LauncherApp {
     selected_categories: [CategoryFilter; 3],
     /// 卡片菜单里输入新类别的临时草稿。
     category_draft: String,
+    /// 类别栏内联新建/重命名状态。
+    category_editor: Option<CategoryEditor>,
+    /// 快捷项卡片内联重命名状态。
+    tile_rename: Option<TileRename>,
 }
 
 impl LauncherApp {
@@ -91,16 +129,39 @@ impl LauncherApp {
         install_cjk_font(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(theme::panel_visuals());
         let config = Config::load(&config::config_path());
-        let hotkey = register_hotkey(&config.hotkey);
-        let (status, status_ok) = match &hotkey {
-            Ok(_) => ("热键已就绪".to_owned(), true),
-            Err(error) => (error.clone(), false),
+        let taskbar_watcher = TaskbarLongPressWatcher::start(
+            cc.egui_ctx.clone(),
+            config.trigger_mode.uses_taskbar_long_press(),
+            config.taskbar_hold_ms,
+        );
+        let (hotkey, status, status_ok) = if config.trigger_mode.uses_keyboard_hotkey() {
+            match register_hotkey(&config.hotkey) {
+                Ok(reg) => {
+                    let msg = match config.trigger_mode {
+                        TriggerMode::Both => format!(
+                            "任务栏长按左键（{} ms）与热键 {} 已就绪",
+                            config.taskbar_hold_ms,
+                            reg.label()
+                        ),
+                        _ => format!("热键 {} 已就绪", reg.label()),
+                    };
+                    (Some(reg), msg, true)
+                }
+                Err(error) => (None, error, false),
+            }
+        } else {
+            (
+                None,
+                format!("任务栏长按左键已就绪（{} ms）", config.taskbar_hold_ms),
+                true,
+            )
         };
         let tray = Tray::new().map_err(|error| tracing::warn!("{error}")).ok();
         Self {
             hotkey_draft: config.hotkey.clone(),
             config,
-            hotkey: hotkey.ok(),
+            hotkey,
+            taskbar_watcher,
             _tray: tray,
             page: Page::Apps,
             status,
@@ -113,6 +174,8 @@ impl LauncherApp {
             search: String::new(),
             selected_categories: [CategoryFilter::All, CategoryFilter::All, CategoryFilter::All],
             category_draft: String::new(),
+            category_editor: None,
+            tile_rename: None,
         }
     }
 
@@ -159,6 +222,13 @@ impl LauncherApp {
     /// 保存设置页中的热键。失败时保留旧热键。
     fn apply_hotkey(&mut self) {
         let draft = self.hotkey_draft.trim();
+        if !self.config.trigger_mode.uses_keyboard_hotkey() {
+            self.config.hotkey = draft.to_string();
+            let _ = self.config.save(&config::config_path());
+            self.status = format!("已保存热键配置：{draft}");
+            self.status_ok = true;
+            return;
+        }
         match register_hotkey(draft) {
             Ok(registration) => {
                 self.config.hotkey = draft.to_string();
@@ -174,6 +244,88 @@ impl LauncherApp {
         }
     }
 
+    /// 切换呼出触发方式并立即持久化。
+    fn apply_trigger_mode(&mut self, mode: TriggerMode) {
+        if self.config.trigger_mode == mode {
+            return;
+        }
+        self.config.trigger_mode = mode;
+        self.taskbar_watcher
+            .update(mode.uses_taskbar_long_press(), self.config.taskbar_hold_ms);
+        if mode.uses_keyboard_hotkey() {
+            if self.hotkey.is_none() {
+                match register_hotkey(self.config.hotkey.trim()) {
+                    Ok(registration) => {
+                        self.hotkey = Some(registration);
+                        self.status_ok = true;
+                    }
+                    Err(error) => {
+                        self.status = error;
+                        self.status_ok = false;
+                        let _ = self.config.save(&config::config_path());
+                        return;
+                    }
+                }
+            }
+            let label = self
+                .hotkey
+                .as_ref()
+                .map(|h| h.label())
+                .unwrap_or_else(|| self.config.hotkey.clone());
+            self.status = match mode {
+                TriggerMode::Both => format!(
+                    "已启用任务栏长按左键（{} ms）与热键 {}",
+                    self.config.taskbar_hold_ms, label
+                ),
+                _ => format!("呼出方式已改为热键 {label}"),
+            };
+            self.status_ok = true;
+        } else {
+            self.hotkey = None;
+            self.status = format!(
+                "呼出方式已改为任务栏长按左键（{} ms）",
+                self.config.taskbar_hold_ms
+            );
+            self.status_ok = true;
+        }
+        let _ = self.config.save(&config::config_path());
+    }
+
+    /// 更新任务栏长按时长并立即生效。
+    fn apply_taskbar_hold_ms(&mut self, ms: u64) {
+        let clamped = self.config.set_taskbar_hold_ms(ms);
+        self.taskbar_watcher
+            .update(self.config.trigger_mode.uses_taskbar_long_press(), clamped);
+        let _ = self.config.save(&config::config_path());
+        self.status = format!("任务栏长按时长已设为 {clamped} ms");
+        self.status_ok = true;
+    }
+
+    /// 底部栏右侧显示的呼出与隐藏提示。
+    fn wakeup_hint(&self) -> String {
+        let hotkey = self.hotkey.as_ref().map(|h| h.label()).unwrap_or_default();
+        match self.config.trigger_mode {
+            TriggerMode::TaskbarLongPress => format!(
+                "任务栏长按左键({}ms) 呼出　 Esc 隐藏",
+                self.config.taskbar_hold_ms
+            ),
+            TriggerMode::KeyboardHotkey => {
+                if hotkey.is_empty() {
+                    "Esc 隐藏".to_string()
+                } else {
+                    format!("{hotkey} 呼出　 Esc 隐藏")
+                }
+            }
+            TriggerMode::Both => {
+                if hotkey.is_empty() {
+                    format!("任务栏长按左键({}ms) 呼出　 Esc 隐藏", self.config.taskbar_hold_ms)
+                } else {
+                    format!("任务栏长按 / {hotkey} 呼出　 Esc 隐藏")
+                }
+            }
+        }
+    }
+
     /// 左侧为快捷分类，右侧为内置工具和设置，窄窗口也保留全部入口。
     fn navigation(&mut self, ui: &mut egui::Ui) {
         let mut tab = |ui: &mut egui::Ui, page, label, glyph| {
@@ -181,6 +333,8 @@ impl LauncherApp {
             if nav_item(ui, label, glyph, self.page == page, running).clicked() {
                 if self.page != page {
                     self.search.clear();
+                    self.category_editor = None;
+                    self.tile_rename = None;
                     self.page = page;
                 }
                 if page == Page::GeminiProxy {
@@ -250,7 +404,7 @@ impl LauncherApp {
             Some(k) => self.config.of_kind(k).into_iter().cloned().collect(),
             None => self.recent_items(),
         };
-        let categories = kind.map(|k| self.config.categories_of(k)).unwrap_or_default();
+        let mut categories = kind.map(|k| self.config.categories_of(k)).unwrap_or_default();
         if let Some(k) = kind {
             let idx = kind_index(k);
             let has_uncat = self.config.has_uncategorized(k);
@@ -266,6 +420,11 @@ impl LauncherApp {
             ui.add_space(10.0);
             let total = items.len();
             let uncat_count = items.iter().filter(|i| i.category.trim().is_empty()).count();
+            let mut start_create = false;
+            let mut start_rename: Option<String> = None;
+            let mut delete_category: Option<String> = None;
+            let mut editor_submit = false;
+            let mut editor_cancel = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let all_selected = self.selected_categories[idx] == CategoryFilter::All;
@@ -274,12 +433,38 @@ impl LauncherApp {
                     changed = true;
                 }
                 for cat in &categories {
+                    let is_renaming = matches!(
+                        &self.category_editor,
+                        Some(CategoryEditor::Rename { kind: ek, old_name, .. }) if *ek == k && old_name == cat
+                    );
+                    if is_renaming {
+                        if let Some(CategoryEditor::Rename { draft, request_focus, .. }) = &mut self.category_editor {
+                            let (sub, can) = inline_category_input(ui, "cat_rename_input", "输入名称", draft, request_focus);
+                            editor_submit |= sub;
+                            editor_cancel |= can;
+                        }
+                        continue;
+                    }
                     let count = items.iter().filter(|i| i.category.trim() == cat).count();
                     let selected = matches!(&self.selected_categories[idx], CategoryFilter::Named(cur) if cur == cat);
-                    if category_chip(ui, &format!("{cat} ({count})"), selected).clicked() {
+                    let resp = category_chip(ui, &format!("{cat} ({count})"), selected)
+                        .on_hover_text("单击筛选，双击或右键重命名");
+                    if resp.double_clicked() {
+                        start_rename = Some(cat.clone());
+                    } else if resp.clicked() {
                         self.selected_categories[idx] = CategoryFilter::Named(cat.clone());
                         changed = true;
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("重命名分类").clicked() {
+                            start_rename = Some(cat.clone());
+                            ui.close();
+                        }
+                        if ui.button(RichText::new("删除分类").color(theme::DANGER_FG)).clicked() {
+                            delete_category = Some(cat.clone());
+                            ui.close();
+                        }
+                    });
                 }
                 if has_uncat {
                     let selected = self.selected_categories[idx] == CategoryFilter::Uncategorized;
@@ -288,7 +473,99 @@ impl LauncherApp {
                         changed = true;
                     }
                 }
+                let is_creating = matches!(
+                    &self.category_editor,
+                    Some(CategoryEditor::Create { kind: ek, .. }) if *ek == k
+                );
+                if is_creating {
+                    if let Some(CategoryEditor::Create { draft, request_focus, .. }) = &mut self.category_editor {
+                        let (sub, can) = inline_category_input(ui, "cat_create_input", "新分类名", draft, request_focus);
+                        editor_submit |= sub;
+                        editor_cancel |= can;
+                    }
+                } else if category_action_chip(ui, "＋ 新建分类").clicked() {
+                    start_create = true;
+                }
             });
+
+            if start_create {
+                self.tile_rename = None;
+                self.category_editor = Some(CategoryEditor::Create {
+                    kind: k,
+                    draft: String::new(),
+                    request_focus: true,
+                });
+            } else if let Some(old_name) = start_rename {
+                self.tile_rename = None;
+                self.category_editor = Some(CategoryEditor::Rename {
+                    kind: k,
+                    draft: old_name.clone(),
+                    old_name,
+                    request_focus: true,
+                });
+            } else if let Some(target_cat) = delete_category {
+                if self.config.remove_category(k, &target_cat) {
+                    let _ = self.config.save(&config::config_path());
+                    if matches!(&self.selected_categories[idx], CategoryFilter::Named(cur) if cur == &target_cat) {
+                        self.selected_categories[idx] = CategoryFilter::All;
+                    }
+                    if matches!(&self.category_editor, Some(CategoryEditor::Rename { kind: ek, old_name, .. }) if *ek == k && old_name == &target_cat) {
+                        self.category_editor = None;
+                    }
+                    categories = self.config.categories_of(k);
+                    items = self.config.of_kind(k).into_iter().cloned().collect();
+                    self.status = format!("已删除分类：{target_cat}（原项目移至未分类）");
+                    self.status_ok = true;
+                    changed = true;
+                }
+            } else if editor_cancel {
+                self.category_editor = None;
+            } else if editor_submit {
+                match self.category_editor.clone() {
+                    Some(CategoryEditor::Create { draft, .. }) => {
+                        match self.config.add_category(k, &draft) {
+                            Ok(created) => {
+                                let _ = self.config.save(&config::config_path());
+                                self.selected_categories[idx] = CategoryFilter::Named(created.clone());
+                                self.category_editor = None;
+                                categories = self.config.categories_of(k);
+                                self.status = format!("已新建分类：{created}");
+                                self.status_ok = true;
+                                changed = true;
+                            }
+                            Err(err) => {
+                                self.status = err.to_owned();
+                                self.status_ok = false;
+                            }
+                        }
+                    }
+                    Some(CategoryEditor::Rename { old_name, draft, .. }) => {
+                        match self.config.rename_category(k, &old_name, &draft) {
+                            Ok(renamed) => {
+                                let _ = self.config.save(&config::config_path());
+                                if matches!(&self.selected_categories[idx], CategoryFilter::Named(cur) if cur == &old_name) {
+                                    self.selected_categories[idx] = CategoryFilter::Named(renamed.clone());
+                                }
+                                self.category_editor = None;
+                                categories = self.config.categories_of(k);
+                                items = self.config.of_kind(k).into_iter().cloned().collect();
+                                self.status = if old_name == renamed {
+                                    "类别名称未变化".to_owned()
+                                } else {
+                                    format!("已重命名分类：{old_name} → {renamed}")
+                                };
+                                self.status_ok = true;
+                                changed = true;
+                            }
+                            Err(err) => {
+                                self.status = err.to_owned();
+                                self.status_ok = false;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
 
             match &self.selected_categories[idx] {
                 CategoryFilter::All => {}
@@ -314,14 +591,22 @@ impl LauncherApp {
         let mut open = if enter { items.first().map(|item| item.path.clone()) } else { None };
         let mut remove = None;
         let mut set_category = None;
+        let mut start_tile_rename = None;
+        let mut commit_tile_rename = false;
+        let mut cancel_tile_rename = false;
         let height = (ui.available_height() - 32.0).max(0.0);
         ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
             ui.set_min_height(height);
             if items.is_empty() {
                 let message = if !query.is_empty() {
                     "没有匹配的项目".to_owned()
-                } else if kind.is_some() {
-                    format!("还没有{title}，点右上角添加")
+                } else if let Some(k) = kind {
+                    match &self.selected_categories[kind_index(k)] {
+                        CategoryFilter::Named(cat) => format!("分类「{cat}」还没有{title}，点右上角添加"),
+                        CategoryFilter::All | CategoryFilter::Uncategorized => {
+                            format!("还没有{title}，点右上角添加")
+                        }
+                    }
                 } else {
                     "还没有打开记录".to_owned()
                 };
@@ -348,6 +633,7 @@ impl LauncherApp {
                         for item in items.iter().skip(row * columns).take(columns) {
                             let icon = self.icons.get(ui.ctx(), &item.path);
                             let size = Vec2::new(width, tile_height);
+                            let renaming = self.tile_rename.as_mut().filter(|r| r.path == item.path);
                             match shortcut_tile(
                                 ui,
                                 item,
@@ -356,9 +642,15 @@ impl LauncherApp {
                                 kind.is_some(),
                                 &categories,
                                 &mut self.category_draft,
+                                renaming,
                             ) {
                                 Some(TileAction::Open) => open = Some(item.path.clone()),
                                 Some(TileAction::Remove) => remove = Some(item.path.clone()),
+                                Some(TileAction::StartRename) => {
+                                    start_tile_rename = Some((item.path.clone(), item.name.clone()));
+                                }
+                                Some(TileAction::CommitRename) => commit_tile_rename = true,
+                                Some(TileAction::CancelRename) => cancel_tile_rename = true,
                                 Some(TileAction::SetCategory(cat)) => {
                                     set_category = Some((item.path.clone(), cat));
                                 }
@@ -370,94 +662,274 @@ impl LauncherApp {
             });
         });
 
-        let hotkey = self.hotkey.as_ref().map(|h| h.label()).unwrap_or_default();
-        let hint = if hotkey.is_empty() {
-            "Esc 隐藏".to_string()
-        } else {
-            format!("{hotkey} 呼出　 Esc 隐藏")
-        };
+        let hint = self.wakeup_hint();
         footer_bar(ui, &self.status, &hint, self.status_ok);
-        if let Some(path) = remove {
+        if let Some((path, name)) = start_tile_rename {
+            self.category_editor = None;
+            self.tile_rename = Some(TileRename {
+                path,
+                draft: name,
+                request_focus: true,
+            });
+        } else if cancel_tile_rename {
+            self.tile_rename = None;
+        } else if commit_tile_rename {
+            if let Some(rename) = self.tile_rename.take() {
+                match self.config.rename(&rename.path, &rename.draft) {
+                    Ok(new_name) => {
+                        let _ = self.config.save(&config::config_path());
+                        self.status = format!("已重命名为：{new_name}");
+                        self.status_ok = true;
+                    }
+                    Err(err) => {
+                        self.status = err.to_owned();
+                        self.status_ok = false;
+                    }
+                }
+            }
+        } else if let Some(path) = remove {
+            if self.tile_rename.as_ref().is_some_and(|r| r.path == path) {
+                self.tile_rename = None;
+            }
             self.config.remove(&path);
             let _ = self.config.save(&config::config_path());
         } else if let Some((path, cat)) = set_category {
-            self.config.set_category(&path, &cat);
-            let _ = self.config.save(&config::config_path());
-            self.status = if cat.is_empty() {
-                "已移至未分类".to_owned()
+            if matches!(cat.trim(), "全部" | "未分类") {
+                self.status = "类别名称不能使用「全部」或「未分类」".to_owned();
+                self.status_ok = false;
             } else {
-                format!("已归入分类：{cat}")
-            };
-            self.status_ok = true;
+                self.config.set_category(&path, &cat);
+                let _ = self.config.save(&config::config_path());
+                self.status = if cat.is_empty() {
+                    "已移至未分类".to_owned()
+                } else {
+                    format!("已归入分类：{cat}")
+                };
+                self.status_ok = true;
+            }
         } else if let Some(path) = open {
             self.open_path(&path, ui.ctx());
         }
     }
 
-    /// 绘制热键设置。
+    /// 绘制规范分组布局的设置页面。
     fn show_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("设置").strong().size(18.0).color(theme::TEXT));
-            ui.label(RichText::new("热键与行为").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("设置").strong().size(20.0).color(theme::TEXT));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("呼出方式、窗口行为与数据")
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
         });
         ui.add_space(12.0);
 
-        let body_height = (ui.available_height() - 30.0).max(0.0);
+        let mut next_mode = None;
+        let mut next_hold_ms = None;
+        let mut save_hotkey = false;
+        let mut open_data_dir = false;
+
+        let body_height = (ui.available_height() - 32.0).max(0.0);
         ui.allocate_ui(Vec2::new(ui.available_width(), body_height), |ui| {
-            Frame::new()
-                .fill(theme::SURFACE)
-                .stroke(Stroke::new(1.0, theme::CARD_BORDER))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(16))
+            ScrollArea::vertical()
+                .id_salt("settings_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("全局呼出热键").strong().size(13.0).color(theme::TEXT));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let edit = egui::TextEdit::singleline(&mut self.hotkey_draft)
-                            .desired_width(240.0)
-                            .margin(Margin::symmetric(10, 7));
-                        ui.add(edit);
-                        ui.add_space(4.0);
-                        if primary_button(ui, "保存").clicked() {
-                            self.apply_hotkey();
+                    let content_width = ui.available_width().min(740.0);
+                    ui.set_max_width(content_width);
+
+                    // 分组 1：呼出方式
+                    let badge_text = if self.status_ok { "已生效" } else { "配置异常" };
+                    let badge_color = if self.status_ok {
+                        theme::OK_DOT
+                    } else {
+                        theme::DANGER_FG
+                    };
+                    settings_card(ui, "呼出方式", Some((badge_text, badge_color)), |ui| {
+                        settings_row(ui, "触发方式", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                for mode in [
+                                    TriggerMode::TaskbarLongPress,
+                                    TriggerMode::KeyboardHotkey,
+                                    TriggerMode::Both,
+                                ] {
+                                    let selected = self.config.trigger_mode == mode;
+                                    if category_chip(ui, mode.label(), selected).clicked() {
+                                        next_mode = Some(mode);
+                                    }
+                                }
+                            });
+                        });
+
+                        if self.config.trigger_mode.uses_taskbar_long_press() {
+                            settings_divider(ui);
+                            settings_row(ui, "长按时长", |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mut hold = self.config.taskbar_hold_ms;
+                                        let slider = egui::Slider::new(
+                                            &mut hold,
+                                            MIN_TASKBAR_HOLD_MS..=MAX_TASKBAR_HOLD_MS,
+                                        )
+                                        .step_by(50.0)
+                                        .suffix(" ms");
+                                        if ui.add_sized(Vec2::new(220.0, 22.0), slider).changed() {
+                                            next_hold_ms = Some(hold);
+                                        }
+                                        ui.add_space(6.0);
+                                        for preset in [300_u64, 450, 600] {
+                                            if sample_chip(ui, &format!("{preset} ms")).clicked() {
+                                                next_hold_ms = Some(preset);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "鼠标位于主屏或副屏任务栏时，按住左键达到设定时长即可唤出或隐藏（拖动图标不触发）。",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                    );
+                                });
+                            });
                         }
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("常用示例：").size(11.5).color(theme::MUTED));
-                        for sample in ["alt+Space", "ctrl+shift+Space"] {
-                            if sample_chip(ui, sample).clicked() {
-                                self.hotkey_draft = sample.to_string();
-                            }
+
+                        if self.config.trigger_mode.uses_keyboard_hotkey() {
+                            settings_divider(ui);
+                            settings_row(ui, "全局热键", |ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let edit = egui::TextEdit::singleline(&mut self.hotkey_draft)
+                                            .id_salt("settings_hotkey_input")
+                                            .hint_text("例如 alt+Space")
+                                            .desired_width(210.0)
+                                            .margin(Margin::symmetric(10, 6));
+                                        let resp = ui.add(edit);
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter))
+                                        {
+                                            save_hotkey = true;
+                                        }
+                                        ui.add_space(4.0);
+                                        if primary_button(ui, "保存").clicked() {
+                                            save_hotkey = true;
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("常用示例：")
+                                                .size(11.5)
+                                                .color(theme::MUTED),
+                                        );
+                                        for sample in ["alt+Space", "ctrl+shift+Space"] {
+                                            if sample_chip(ui, sample).clicked() {
+                                                self.hotkey_draft = sample.to_string();
+                                            }
+                                        }
+                                    });
+                                });
+                            });
                         }
-                    });
-                    ui.add_space(14.0);
-                    Frame::new()
-                        .fill(theme::HINT_BG)
-                        .stroke(Stroke::new(1.0, theme::DIVIDER))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 9))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+
+                        if !self.status_ok {
+                            settings_divider(ui);
                             ui.horizontal(|ui| {
-                                let dot_color = if self.status_ok {
-                                    theme::OK_DOT
-                                } else {
-                                    theme::DANGER_FG
-                                };
-                                status_dot(ui, dot_color);
+                                status_dot(ui, theme::DANGER_FG);
                                 ui.label(
-                                    RichText::new(format!("{}（按下后在光标所在显示器弹出）", self.status))
+                                    RichText::new(&self.status)
+                                        .size(12.0)
+                                        .color(theme::DANGER_FG),
+                                );
+                            });
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // 分组 2：窗口与托盘行为
+                    settings_card(ui, "窗口与托盘", None, |ui| {
+                        settings_row(ui, "弹出位置", |ui| {
+                            ui.label(
+                                RichText::new("自动在当前光标所在显示器弹出")
+                                    .size(12.5)
+                                    .color(theme::TEXT),
+                            );
+                        });
+                        settings_divider(ui);
+                        settings_row(ui, "快速隐藏", |ui| {
+                            ui.label(
+                                RichText::new("按 Esc 键或点击顶部「隐藏」收起到系统托盘")
+                                    .size(12.5)
+                                    .color(theme::TEXT),
+                            );
+                        });
+                        settings_divider(ui);
+                        settings_row(ui, "托盘操作", |ui| {
+                            ui.label(
+                                RichText::new("单击托盘图标切换窗口，右键选择「退出」结束程序")
+                                    .size(12.5)
+                                    .color(theme::TEXT),
+                            );
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // 分组 3：数据与配置
+                    let cfg_path = config::config_path();
+                    let app_count = self.config.of_kind(ShortcutKind::App).len();
+                    let folder_count = self.config.of_kind(ShortcutKind::Folder).len();
+                    let file_count = self.config.of_kind(ShortcutKind::File).len();
+                    let recent_count = self.config.recents.len();
+                    settings_card(ui, "数据与配置", None, |ui| {
+                        settings_row(ui, "配置文件", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(cfg_path.display().to_string())
                                         .size(12.0)
                                         .color(theme::TEXT),
                                 );
+                                ui.add_space(6.0);
+                                if secondary_button(ui, "打开数据目录").clicked() {
+                                    open_data_dir = true;
+                                }
                             });
                         });
+                        settings_divider(ui);
+                        settings_row(ui, "当前收录", |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "程序 {app_count} 项 · 文件夹 {folder_count} 项 · 文件 {file_count} 项 · 最近 {recent_count} 条"
+                                ))
+                                .size(12.5)
+                                .color(theme::TEXT),
+                            );
+                        });
+                    });
                 });
         });
 
-        footer_bar(ui, &self.status, "Esc 隐藏到托盘", self.status_ok);
+        if let Some(mode) = next_mode {
+            self.apply_trigger_mode(mode);
+        } else if let Some(ms) = next_hold_ms {
+            self.apply_taskbar_hold_ms(ms);
+        } else if save_hotkey {
+            self.apply_hotkey();
+        } else if open_data_dir {
+            let dir = config::data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            if let Err(err) = launch::open_path(&dir) {
+                self.status = err;
+                self.status_ok = false;
+            }
+        }
+
+        let hint = self.wakeup_hint();
+        footer_bar(ui, &self.status, &hint, self.status_ok);
     }
 
     /// 把品牌图标设到当前窗口，任务栏和 Alt-Tab 才会换掉默认图标。
@@ -516,7 +988,10 @@ impl eframe::App for LauncherApp {
             self.allow_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if hotkey_pressed(self.hotkey.as_ref()) || Tray::toggle_requested() {
+        if hotkey_pressed(self.hotkey.as_ref())
+            || self.taskbar_watcher.take_triggered()
+            || Tray::toggle_requested()
+        {
             self.toggle(ctx);
         }
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit {
@@ -524,7 +999,12 @@ impl eframe::App for LauncherApp {
             self.hide(ctx);
         }
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
-            self.hide(ctx);
+            if self.category_editor.is_some() || self.tile_rename.is_some() {
+                self.category_editor = None;
+                self.tile_rename = None;
+            } else {
+                self.hide(ctx);
+            }
         }
     }
 
@@ -798,14 +1278,51 @@ fn kind_index(kind: ShortcutKind) -> usize {
     }
 }
 
+/// 类别栏原位极简输入框（回车或点 ✓ 确认，Esc 或点 × 取消）。
+fn inline_category_input(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    hint: &str,
+    draft: &mut String,
+    request_focus: &mut bool,
+) -> (bool, bool) {
+    let mut submit = false;
+    let mut cancel = false;
+    let edit = egui::TextEdit::singleline(draft)
+        .id_salt(id_salt)
+        .hint_text(hint)
+        .font(FontId::proportional(12.0))
+        .desired_width(104.0)
+        .margin(Margin::symmetric(8, 3));
+    let resp = ui.add(edit);
+    if *request_focus {
+        resp.request_focus();
+        *request_focus = false;
+    }
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        submit = true;
+    }
+    if inline_icon_button(ui, "✓", true).on_hover_text("确定").clicked() {
+        submit = true;
+    }
+    if inline_icon_button(ui, "×", false).on_hover_text("取消").clicked() {
+        cancel = true;
+    }
+    (submit, cancel)
+}
+
 /// 卡片只报告意图，配置更新、启动与隐藏统一交给主窗口。
 enum TileAction {
     Open,
     Remove,
+    StartRename,
+    CommitRename,
+    CancelRename,
     SetCategory(String),
 }
 
 /// 紧凑大图标快捷卡片。图标纹理由缓存持有，名称超宽时省略，悬停显示完整路径。
+#[allow(clippy::too_many_arguments)]
 fn shortcut_tile(
     ui: &mut egui::Ui,
     item: &Shortcut,
@@ -814,16 +1331,20 @@ fn shortcut_tile(
     removable: bool,
     categories: &[String],
     category_draft: &mut String,
+    renaming: Option<&mut TileRename>,
 ) -> Option<TileAction> {
     let (_, rect) = ui.allocate_space(size);
     let id = ui.make_persistent_id(&item.path);
+    let is_renaming = renaming.is_some();
     let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.name));
-    let more = removable.then(|| {
+    let more = (removable && !is_renaming).then(|| {
         let area = Rect::from_min_size(rect.right_top() + Vec2::new(-26.0, 2.0), Vec2::new(24.0, 22.0));
         ui.interact(area, id.with("more"), Sense::click())
     });
-    let active = response.hovered() || response.has_focus()
+    let active = is_renaming
+        || response.hovered()
+        || response.has_focus()
         || more.as_ref().is_some_and(|m| m.hovered() || m.has_focus());
     let painter = ui.painter();
     let (fill, border) = if active {
@@ -845,11 +1366,55 @@ fn shortcut_tile(
         painter.text(center, Align2::CENTER_CENTER, mark, FontId::proportional(14.0), fg);
     }
 
+    if let Some(rename) = renaming {
+        let edit_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.bottom() - 26.0),
+            egui::pos2(rect.right() - 6.0, rect.bottom() - 4.0),
+        );
+        let edit = egui::TextEdit::singleline(&mut rename.draft)
+            .id_salt(("tile_rename", &item.path))
+            .font(FontId::proportional(12.0))
+            .margin(Margin::symmetric(4, 2));
+        let edit_resp = ui.put(edit_rect, edit);
+        if rename.request_focus {
+            edit_resp.request_focus();
+            rename.request_focus = false;
+        }
+        if edit_resp.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                return Some(TileAction::CancelRename);
+            }
+            return Some(TileAction::CommitRename);
+        }
+        return None;
+    }
+
     let mut job = egui::text::LayoutJob::simple_singleline(item.name.clone(), FontId::proportional(12.0), theme::TEXT);
     job.wrap = egui::text::TextWrapping::truncate_at_width(size.x - 14.0);
     let name = painter.layout_job(job);
     let pos = rect.center_bottom() - Vec2::new(name.size().x / 2.0, name.size().y + if compact { 7.0 } else { 9.0 });
     painter.galley(pos, name, theme::TEXT);
+
+    let mut context_action = None;
+    if removable {
+        response.context_menu(|ui| {
+            if ui.button("打开").clicked() {
+                context_action = Some(TileAction::Open);
+                ui.close();
+            }
+            if ui.button("重命名").clicked() {
+                context_action = Some(TileAction::StartRename);
+                ui.close();
+            }
+            if ui.button(RichText::new("从列表移除").color(theme::DANGER_FG)).clicked() {
+                context_action = Some(TileAction::Remove);
+                ui.close();
+            }
+        });
+    }
+    if context_action.is_some() {
+        return context_action;
+    }
 
     if let Some(more) = more {
         more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "更多操作"));
@@ -867,6 +1432,10 @@ fn shortcut_tile(
             if ui.button("打开").clicked() {
                 ui.close();
                 return Some(TileAction::Open);
+            }
+            if ui.button("重命名").clicked() {
+                ui.close();
+                return Some(TileAction::StartRename);
             }
             let mut cat_action = None;
             ui.menu_button("移动分类", |ui| {
@@ -928,6 +1497,63 @@ fn shortcut_tile(
         format!("{} · {} / {}\n{}", item.name, item.kind.label(), item.category, item.path.display())
     };
     response.on_hover_text(tip).clicked().then_some(TileAction::Open)
+}
+
+/// 设置页分组卡片容器，顶部显示分组标题与可选状态标识。
+fn settings_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge: Option<(&str, Color32)>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong().size(14.0).color(theme::TEXT));
+                if let Some((text, color)) = badge {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(text).size(11.5).color(theme::MUTED));
+                        status_dot(ui, color);
+                    });
+                }
+            });
+            settings_divider(ui);
+            add_contents(ui);
+        });
+}
+
+/// 设置页分组卡片内的规范左右双列行（左侧固定标签列，右侧控件列）。
+fn settings_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(104.0, 24.0),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(12.5).color(theme::MUTED));
+            },
+        );
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            add_control(ui);
+        });
+    });
+}
+
+/// 设置页卡片内横向细分隔线。
+fn settings_divider(ui: &mut egui::Ui) {
+    ui.add_space(8.0);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(1.0, theme::DIVIDER),
+    );
+    ui.add_space(10.0);
 }
 
 /// 安装系统中文字体，避免名称显示为方框。

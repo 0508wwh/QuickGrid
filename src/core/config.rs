@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,22 +12,119 @@ const FILE_NAME: &str = "config.toml";
 /// 默认呼出热键。使用物理键名，便于直接交给热键库解析。
 pub const DEFAULT_HOTKEY: &str = "alt+Space";
 
+/// 任务栏长按左键默认时长（毫秒）。
+pub const DEFAULT_TASKBAR_HOLD_MS: u64 = 450;
+
+/// 任务栏长按左键最短时长（毫秒）。
+pub const MIN_TASKBAR_HOLD_MS: u64 = 200;
+
+/// 任务栏长按左键最长时长（毫秒）。
+pub const MAX_TASKBAR_HOLD_MS: u64 = 1000;
+
 /// 最近使用记录保留条数。
 const MAX_RECENTS: usize = 32;
+
+/// 窗口呼出触发方式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerMode {
+    /// 鼠标位于任务栏时，长按鼠标左键唤出（默认）。
+    #[default]
+    TaskbarLongPress,
+    /// 仅使用全局键盘热键唤出。
+    KeyboardHotkey,
+    /// 同时启用任务栏长按左键与全局键盘热键。
+    Both,
+}
+
+impl TriggerMode {
+    /// 是否启用任务栏长按左键唤出。
+    pub fn uses_taskbar_long_press(self) -> bool {
+        matches!(self, Self::TaskbarLongPress | Self::Both)
+    }
+
+    /// 是否启用全局键盘热键唤出。
+    pub fn uses_keyboard_hotkey(self) -> bool {
+        matches!(self, Self::KeyboardHotkey | Self::Both)
+    }
+
+    /// 设置页展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TaskbarLongPress => "任务栏长按左键",
+            Self::KeyboardHotkey => "键盘热键",
+            Self::Both => "同时启用",
+        }
+    }
+}
+
+/// 供 serde 反序列化默认长按时长使用。
+fn default_taskbar_hold_ms() -> u64 {
+    DEFAULT_TASKBAR_HOLD_MS
+}
 
 /// 持久化配置。旧文件里的 `folders` 会在读取后并入 `items`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// 呼出方式（默认任务栏长按左键）。
+    #[serde(default)]
+    pub trigger_mode: TriggerMode,
+    /// 任务栏长按左键唤出时长（毫秒）。
+    #[serde(default = "default_taskbar_hold_ms")]
+    pub taskbar_hold_ms: u64,
     /// 全局热键，例如 `alt+Space`。
+    #[serde(default = "default_hotkey")]
     pub hotkey: String,
     /// 用户添加的程序、文件夹和文件。
     #[serde(default)]
     pub items: Vec<Shortcut>,
     /// 最近成功打开的路径，新记录在前。
     pub recents: Vec<String>,
+    /// 各类型下显式保存的类别列表（支持空分类，保持创建顺序）。
+    #[serde(default, skip_serializing_if = "CategoryLists::is_empty")]
+    pub categories: CategoryLists,
     /// 旧版只保存文件夹。读取后迁移，保存时不再写出。
     #[serde(default, skip_serializing)]
     folders: Vec<LegacyFolder>,
+}
+
+/// 程序、文件夹、文件各自保存的类别列表。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoryLists {
+    /// 程序分类列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app: Vec<String>,
+    /// 文件夹分类列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder: Vec<String>,
+    /// 文件分类列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file: Vec<String>,
+}
+
+impl CategoryLists {
+    /// 是否三种类型下均无显式分类。
+    fn is_empty(&self) -> bool {
+        self.app.is_empty() && self.folder.is_empty() && self.file.is_empty()
+    }
+
+    /// 返回指定类型的分类列表只读引用。
+    fn of(&self, kind: ShortcutKind) -> &[String] {
+        match kind {
+            ShortcutKind::App => &self.app,
+            ShortcutKind::Folder => &self.folder,
+            ShortcutKind::File => &self.file,
+        }
+    }
+
+    /// 返回指定类型的分类列表可变引用。
+    fn of_mut(&mut self, kind: ShortcutKind) -> &mut Vec<String> {
+        match kind {
+            ShortcutKind::App => &mut self.app,
+            ShortcutKind::Folder => &mut self.folder,
+            ShortcutKind::File => &mut self.file,
+        }
+    }
 }
 
 /// 一个可点击打开的项目。
@@ -64,12 +162,20 @@ struct LegacyFolder {
     path: PathBuf,
 }
 
+/// 供 serde 反序列化默认热键使用。
+fn default_hotkey() -> String {
+    DEFAULT_HOTKEY.to_string()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
+            trigger_mode: TriggerMode::default(),
+            taskbar_hold_ms: DEFAULT_TASKBAR_HOLD_MS,
             hotkey: DEFAULT_HOTKEY.to_string(),
             items: Vec::new(),
             recents: Vec::new(),
+            categories: CategoryLists::default(),
             folders: Vec::new(),
         }
     }
@@ -108,6 +214,9 @@ impl Config {
         for folder in legacy {
             config.add(folder.name, folder.path, ShortcutKind::Folder);
         }
+        config.taskbar_hold_ms = config
+            .taskbar_hold_ms
+            .clamp(MIN_TASKBAR_HOLD_MS, MAX_TASKBAR_HOLD_MS);
         config
     }
 
@@ -142,9 +251,13 @@ impl Config {
             existing.name = name;
             existing.kind = kind;
             if !category.is_empty() {
-                existing.category = category;
+                existing.category = category.clone();
+                self.ensure_category(kind, &category);
             }
             return;
+        }
+        if !category.is_empty() {
+            self.ensure_category(kind, &category);
         }
         self.items.push(Shortcut {
             name,
@@ -157,9 +270,105 @@ impl Config {
     /// 更新指定路径项目的类别。传入空串表示移至「未分类」。
     pub fn set_category(&mut self, path: &Path, category: &str) {
         let category = category.trim().to_string();
+        let mut matched_kind = None;
         if let Some(existing) = self.items.iter_mut().find(|item| item.path == path) {
-            existing.category = category;
+            existing.category = category.clone();
+            matched_kind = Some(existing.kind);
         }
+        if let Some(kind) = matched_kind
+            && !category.is_empty()
+        {
+            self.ensure_category(kind, &category);
+        }
+    }
+
+    /// 确保非空类别记录在指定类型的分类列表中。
+    fn ensure_category(&mut self, kind: ShortcutKind, category: &str) {
+        let cat = category.trim();
+        if cat.is_empty() {
+            return;
+        }
+        let list = self.categories.of_mut(kind);
+        if !list.iter().any(|existing| existing == cat) {
+            list.push(cat.to_string());
+        }
+    }
+
+    /// 校验分类名称是否合法。
+    fn validate_category_name(name: &str) -> Result<String, &'static str> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("类别名称不能为空");
+        }
+        if matches!(trimmed, "全部" | "未分类") {
+            return Err("类别名称不能使用「全部」或「未分类」");
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// 在指定类型下新建一个分类（允许初始为空）。
+    pub fn add_category(&mut self, kind: ShortcutKind, name: &str) -> Result<String, &'static str> {
+        let name = Self::validate_category_name(name)?;
+        if self.categories_of(kind).iter().any(|existing| existing == &name) {
+            return Err("该类别已存在");
+        }
+        let mut merged = self.categories_of(kind);
+        merged.push(name.clone());
+        *self.categories.of_mut(kind) = merged;
+        Ok(name)
+    }
+
+    /// 重命名指定类型下的类别，并同步更新该类型下所有归属项目。
+    pub fn rename_category(
+        &mut self,
+        kind: ShortcutKind,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<String, &'static str> {
+        let old_name = old_name.trim();
+        let new_name = Self::validate_category_name(new_name)?;
+        let mut merged = self.categories_of(kind);
+        let Some(pos) = merged.iter().position(|existing| existing == old_name) else {
+            return Err("原类别不存在");
+        };
+        if old_name == new_name {
+            return Ok(new_name);
+        }
+        if merged.iter().any(|existing| existing == &new_name) {
+            return Err("目标类别名称已存在");
+        }
+        merged[pos] = new_name.clone();
+        *self.categories.of_mut(kind) = merged;
+        for item in self.items.iter_mut().filter(|item| item.kind == kind) {
+            if item.category.trim() == old_name {
+                item.category = new_name.clone();
+            }
+        }
+        Ok(new_name)
+    }
+
+    /// 删除指定类型下的类别，原归属项目自动移至「未分类」。
+    pub fn remove_category(&mut self, kind: ShortcutKind, name: &str) -> bool {
+        let name = name.trim();
+        let mut merged = self.categories_of(kind);
+        let before = merged.len();
+        merged.retain(|existing| existing != name);
+        if merged.len() == before {
+            return false;
+        }
+        *self.categories.of_mut(kind) = merged;
+        for item in self.items.iter_mut().filter(|item| item.kind == kind) {
+            if item.category.trim() == name {
+                item.category.clear();
+            }
+        }
+        true
+    }
+
+    /// 设置并钳制任务栏长按时长（毫秒）。
+    pub fn set_taskbar_hold_ms(&mut self, ms: u64) -> u64 {
+        self.taskbar_hold_ms = ms.clamp(MIN_TASKBAR_HOLD_MS, MAX_TASKBAR_HOLD_MS);
+        self.taskbar_hold_ms
     }
 
     /// 按路径移除项目。
@@ -169,14 +378,33 @@ impl Config {
         self.recents.retain(|item| item != key.as_ref());
     }
 
+    /// 重命名指定路径项目的显示名称（不修改磁盘文件或文件夹）。
+    pub fn rename(&mut self, path: &Path, new_name: &str) -> Result<String, &'static str> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("名称不能为空");
+        }
+        let Some(existing) = self.items.iter_mut().find(|item| item.path == path) else {
+            return Err("项目不存在");
+        };
+        existing.name = trimmed.to_string();
+        Ok(existing.name.clone())
+    }
+
     /// 返回指定类型的项目。
     pub fn of_kind(&self, kind: ShortcutKind) -> Vec<&Shortcut> {
         self.items.iter().filter(|item| item.kind == kind).collect()
     }
 
-    /// 返回指定类型下已出现的非空类别列表，保持首次出现顺序。
+    /// 返回指定类型下已出现的非空类别列表（含已新建的空分类），保持创建与首次出现顺序。
     pub fn categories_of(&self, kind: ShortcutKind) -> Vec<String> {
         let mut categories = Vec::new();
+        for cat in self.categories.of(kind) {
+            let cat = cat.trim();
+            if !cat.is_empty() && !categories.iter().any(|existing| existing == cat) {
+                categories.push(cat.to_string());
+            }
+        }
         for item in self.items.iter().filter(|item| item.kind == kind) {
             let cat = item.category.trim();
             if !cat.is_empty() && !categories.iter().any(|existing| existing == cat) {
@@ -202,7 +430,8 @@ impl Config {
     }
 }
 
-/// 程序数据目录：新环境使用 `%APPDATA%\QuickGrid`；若已存在旧版 `%APPDATA%\Kuaijie` 且尚未建立新目录，则自动兼容沿用。
+/// 程序数据目录：固定使用 `%APPDATA%\QuickGrid`。
+/// 首次运行时若新目录尚不存在且检测到旧版 `%APPDATA%\Kuaijie`，会自动复制迁移 `config.toml` 与 `proxy`。
 pub fn data_dir() -> PathBuf {
     let Some(roaming) =
         known_folders::get_known_folder_path(known_folders::KnownFolder::RoamingAppData)
@@ -211,10 +440,46 @@ pub fn data_dir() -> PathBuf {
     };
     let primary = roaming.join("QuickGrid");
     let legacy = roaming.join("Kuaijie");
-    if !primary.exists() && legacy.exists() {
-        return legacy;
-    }
+    static MIGRATE_ONCE: Once = Once::new();
+    MIGRATE_ONCE.call_once(|| {
+        migrate_legacy_dir(&legacy, &primary);
+    });
     primary
+}
+
+/// 若新目录不存在且旧目录存在，则复制迁移配置文件与代理目录（保留旧目录作备份）。
+fn migrate_legacy_dir(legacy: &Path, primary: &Path) {
+    if primary.exists() || !legacy.exists() {
+        return;
+    }
+    if let Err(error) = fs::create_dir_all(primary) {
+        tracing::warn!(path = %primary.display(), %error, "创建 QuickGrid 数据目录失败");
+        return;
+    }
+    let legacy_cfg = legacy.join(FILE_NAME);
+    if legacy_cfg.is_file() {
+        let _ = fs::copy(&legacy_cfg, primary.join(FILE_NAME));
+    }
+    let legacy_proxy = legacy.join("proxy");
+    if legacy_proxy.is_dir() {
+        let _ = copy_dir_recursive(&legacy_proxy, &primary.join("proxy"));
+    }
+}
+
+/// 递归复制目录内容，用于旧版代理数据一次性迁移。
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 /// 配置文件路径。
@@ -264,7 +529,105 @@ path = "C:/Users/Public"
         assert!(!config.has_uncategorized(ShortcutKind::Folder));
 
         config.set_category(&path, "");
-        assert!(config.categories_of(ShortcutKind::Folder).is_empty());
+        assert_eq!(config.categories_of(ShortcutKind::Folder), vec!["工作目录"]);
         assert!(config.has_uncategorized(ShortcutKind::Folder));
+
+        assert!(config.remove_category(ShortcutKind::Folder, "工作目录"));
+        assert!(config.categories_of(ShortcutKind::Folder).is_empty());
+    }
+
+    #[test]
+    fn add_and_rename_category_updates_items_and_persists() {
+        let mut config = Config::default();
+        let path = std::env::temp_dir();
+        let other_path = std::env::current_dir().unwrap();
+        assert_eq!(
+            config.add_category(ShortcutKind::App, "  开发工具  "),
+            Ok("开发工具".to_string())
+        );
+        assert!(config.add_category(ShortcutKind::App, "开发工具").is_err());
+        assert!(config.add_category(ShortcutKind::App, "").is_err());
+        assert!(config.add_category(ShortcutKind::App, "未分类").is_err());
+
+        config.add_with_category(
+            "示例程序".to_string(),
+            path,
+            ShortcutKind::App,
+            "开发工具".to_string(),
+        );
+        config.add_with_category(
+            "同名目录分类".to_string(),
+            other_path,
+            ShortcutKind::Folder,
+            "开发工具".to_string(),
+        );
+
+        assert_eq!(
+            config.rename_category(ShortcutKind::App, "开发工具", "常用开发"),
+            Ok("常用开发".to_string())
+        );
+        assert_eq!(config.categories_of(ShortcutKind::App), vec!["常用开发"]);
+        assert_eq!(config.of_kind(ShortcutKind::App)[0].category, "常用开发");
+        // 其他类型的同名分类不受影响。
+        assert_eq!(config.categories_of(ShortcutKind::Folder), vec!["开发工具"]);
+
+        let raw = toml::to_string_pretty(&config).unwrap();
+        let reloaded: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(reloaded.categories_of(ShortcutKind::App), vec!["常用开发"]);
+    }
+
+    #[test]
+    fn rename_shortcut_updates_display_name() {
+        let mut config = Config::default();
+        let folder = std::env::temp_dir();
+        config.add("原目录".to_string(), folder.clone(), ShortcutKind::Folder);
+        assert!(config.rename(&folder, "   ").is_err());
+        assert_eq!(
+            config.rename(&folder, "  常用目录  "),
+            Ok("常用目录".to_string())
+        );
+        assert_eq!(config.of_kind(ShortcutKind::Folder)[0].name, "常用目录");
+    }
+
+    #[test]
+    fn trigger_mode_defaults_to_taskbar_long_press_and_clamps_hold_ms() {
+        let raw = r#"
+hotkey = "alt+Space"
+recents = []
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+        assert_eq!(config.trigger_mode, TriggerMode::TaskbarLongPress);
+        assert_eq!(config.taskbar_hold_ms, DEFAULT_TASKBAR_HOLD_MS);
+
+        assert_eq!(config.set_taskbar_hold_ms(50), MIN_TASKBAR_HOLD_MS);
+        assert_eq!(config.set_taskbar_hold_ms(5000), MAX_TASKBAR_HOLD_MS);
+        config.trigger_mode = TriggerMode::Both;
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.trigger_mode, TriggerMode::Both);
+        assert_eq!(reloaded.taskbar_hold_ms, MAX_TASKBAR_HOLD_MS);
+    }
+
+    #[test]
+    fn migrate_legacy_dir_copies_config_and_proxy_without_removing_legacy() {
+        let root = std::env::temp_dir().join(format!("quickgrid_migrate_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join("Kuaijie");
+        let primary = root.join("QuickGrid");
+        fs::create_dir_all(legacy.join("proxy").join("core")).unwrap();
+        fs::write(legacy.join(FILE_NAME), "hotkey = \"alt+Space\"\n").unwrap();
+        fs::write(legacy.join("proxy").join("settings.json"), "{}").unwrap();
+        fs::write(legacy.join("proxy").join("core").join("config.yaml"), "port: 7890\n").unwrap();
+        fs::write(legacy.join("kuaijie.log"), "old log").unwrap();
+
+        migrate_legacy_dir(&legacy, &primary);
+
+        assert!(primary.join(FILE_NAME).is_file());
+        assert!(primary.join("proxy").join("settings.json").is_file());
+        assert!(primary.join("proxy").join("core").join("config.yaml").is_file());
+        assert!(!primary.join("kuaijie.log").exists());
+        assert!(legacy.join(FILE_NAME).is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

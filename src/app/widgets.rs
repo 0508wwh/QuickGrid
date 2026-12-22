@@ -107,6 +107,45 @@ pub fn category_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Re
     response
 }
 
+/// 绘制类别栏里的轻量操作胶囊（如新建分类、重命名）。
+pub fn category_action_chip(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let painter = ui.painter().clone();
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.0), theme::ACCENT_DARK);
+    let size = Vec2::new(galley.size().x + 18.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hovered = response.hovered() || response.has_focus();
+    let (fill, border) = if hovered {
+        (theme::NAV_HOVER, theme::CARD_HOVER_BORDER)
+    } else {
+        (theme::PILL_BG, theme::DIVIDER)
+    };
+    painter.rect_filled(rect, CornerRadius::same(13), fill);
+    painter.rect_stroke(rect, CornerRadius::same(13), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, theme::ACCENT_DARK);
+    response
+}
+
+/// 绘制与类别胶囊等高的极简图标确认/取消按钮。
+pub fn inline_icon_button(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let hovered = response.hovered() || response.has_focus();
+    let (fill, border, fg) = if primary {
+        let fill = if hovered { theme::ACCENT_DARK } else { theme::ACCENT };
+        (fill, fill, Color32::WHITE)
+    } else if hovered {
+        (theme::NAV_HOVER, theme::CARD_HOVER_BORDER, theme::TEXT)
+    } else {
+        (theme::SURFACE, theme::CARD_BORDER, theme::MUTED)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(13), fill);
+    painter.rect_stroke(rect, CornerRadius::same(13), Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.5), fg);
+    response
+}
+
 /// 绘制空状态说明卡片。
 pub fn empty_state(ui: &mut egui::Ui, message: &str) {
     let width = ui.available_width();
