@@ -178,17 +178,18 @@ impl ProxyPanel {
 
     /// 绘制 Gemini / Antigravity 代理工具页面。
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let p = theme::of(ui);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Gemini 代理")
                     .strong()
                     .size(18.0)
-                    .color(theme::TEXT),
+                    .color(p.text),
             );
             ui.label(
                 RichText::new("Antigravity / Herdr 进程分流 TUN")
                     .size(12.0)
-                    .color(theme::MUTED),
+                    .color(p.muted),
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let sub_label = if self.show_subscription {
@@ -205,33 +206,29 @@ impl ProxyPanel {
 
         // 状态与主控卡片
         Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.card_border))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let dot_color = if self.running {
-                        theme::OK_DOT
-                    } else {
-                        theme::MUTED
-                    };
+                    let dot_color = if self.running { p.ok_dot } else { p.muted };
                     status_dot(ui, dot_color);
                     let status_text = if self.running {
                         "虚拟网卡模式 (TUN) · 运行中"
                     } else {
                         "虚拟网卡未启动"
                     };
-                    ui.label(RichText::new(status_text).strong().size(13.5).color(theme::TEXT));
+                    ui.label(RichText::new(status_text).strong().size(13.5).color(p.text));
                     ui.add_space(8.0);
-                    ui.label(RichText::new(&self.traffic).size(11.5).color(theme::MUTED));
+                    ui.label(RichText::new(&self.traffic).size(11.5).color(p.muted));
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         let (btn_label, btn_fill) = if self.running {
-                            ("停止 TUN", theme::DANGER_FG)
+                            ("停止 TUN", p.danger_fg)
                         } else {
-                            ("启动 TUN", theme::OK_STRONG)
+                            ("启动 TUN", p.ok_strong)
                         };
                         let toggle = ui
                             .add_enabled_ui(!self.busy, |ui| {
@@ -254,7 +251,7 @@ impl ProxyPanel {
 
                 // 节点选择与测速/优选/刷新操作行
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("美国节点").size(12.5).color(theme::MUTED));
+                    ui.label(RichText::new("美国节点").size(12.5).color(p.muted));
                     let prev = self.selected.clone();
                     let display = if self.selected.is_empty() {
                         "暂无可用美国节点"
@@ -276,7 +273,7 @@ impl ProxyPanel {
                     ui.label(
                         RichText::new(format!("延迟 {}", self.delay_text))
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(p.muted),
                     );
                 });
 
@@ -296,7 +293,7 @@ impl ProxyPanel {
                     if self.busy {
                         ui.add_space(4.0);
                         ui.spinner();
-                        ui.label(RichText::new("执行中...").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("执行中...").size(12.0).color(p.muted));
                     }
                 });
             });
@@ -305,14 +302,14 @@ impl ProxyPanel {
         if self.show_subscription {
             ui.add_space(8.0);
             Frame::new()
-                .fill(theme::SURFACE)
-                .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                .fill(p.surface)
+                .stroke(Stroke::new(1.0, p.card_border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("订阅地址").size(12.5).color(theme::TEXT));
+                        ui.label(RichText::new("订阅地址").size(12.5).color(p.text));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.subscription_draft)
                                 .password(true)
@@ -331,25 +328,19 @@ impl ProxyPanel {
         // 实时日志面板（预留 Frame 内边距与底部状态栏空间，防止底栏被裁切）
         let log_area_height = (ui.available_height() - 56.0).max(80.0);
         Frame::new()
-            .fill(theme::LOG_BG)
+            .fill(p.log_bg)
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_height(log_area_height);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("运行日志")
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                    );
+                    ui.label(RichText::new("运行日志").size(11.5).color(p.log_muted));
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("清空")
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(148, 163, 184)),
+                                    RichText::new("清空").size(11.0).color(p.log_muted),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE),
@@ -370,7 +361,7 @@ impl ProxyPanel {
                                 RichText::new(line)
                                     .size(11.0)
                                     .monospace()
-                                    .color(theme::LOG_TEXT),
+                                    .color(p.log_text),
                             );
                         }
                     });

@@ -12,15 +12,6 @@ const FILE_NAME: &str = "config.toml";
 /// 默认呼出热键。使用物理键名，便于直接交给热键库解析。
 pub const DEFAULT_HOTKEY: &str = "alt+Space";
 
-/// 任务栏长按左键默认时长（毫秒）。
-pub const DEFAULT_TASKBAR_HOLD_MS: u64 = 450;
-
-/// 任务栏长按左键最短时长（毫秒）。
-pub const MIN_TASKBAR_HOLD_MS: u64 = 200;
-
-/// 任务栏长按左键最长时长（毫秒）。
-pub const MAX_TASKBAR_HOLD_MS: u64 = 1000;
-
 /// 最近使用记录保留条数。
 const MAX_RECENTS: usize = 32;
 
@@ -28,19 +19,86 @@ const MAX_RECENTS: usize = 32;
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerMode {
-    /// 鼠标位于任务栏时，长按鼠标左键唤出（默认）。
+    /// 鼠标位于任务栏时，左键双击唤出（默认）。
     #[default]
-    TaskbarLongPress,
+    #[serde(alias = "taskbar_long_press")]
+    TaskbarDoubleClick,
     /// 仅使用全局键盘热键唤出。
     KeyboardHotkey,
-    /// 同时启用任务栏长按左键与全局键盘热键。
+    /// 同时启用任务栏双击左键与全局键盘热键。
     Both,
 }
 
+/// 外观主题模式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// 跟随 Windows 系统浅色/深色设置（默认）。
+    #[default]
+    System,
+    /// 固定使用浅色模式。
+    Light,
+    /// 固定使用深色模式。
+    Dark,
+}
+
+impl ThemeMode {
+    /// 设置页展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随 Windows",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    /// 全部可选模式。
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+}
+
+/// 界面配色方案（每套方案均内置浅色与深色两套调校色板）。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    /// 晴空蓝（默认）。
+    #[default]
+    SkyBlue,
+    /// 森氧绿。
+    Emerald,
+    /// 暖阳橙。
+    Amber,
+    /// 星雾紫。
+    Violet,
+    /// 石墨灰。
+    Graphite,
+}
+
+impl ColorScheme {
+    /// 设置页展示名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SkyBlue => "晴空蓝",
+            Self::Emerald => "森氧绿",
+            Self::Amber => "暖阳橙",
+            Self::Violet => "星雾紫",
+            Self::Graphite => "石墨灰",
+        }
+    }
+
+    /// 全部可选配色方案。
+    pub const ALL: [Self; 5] = [
+        Self::SkyBlue,
+        Self::Emerald,
+        Self::Amber,
+        Self::Violet,
+        Self::Graphite,
+    ];
+}
+
 impl TriggerMode {
-    /// 是否启用任务栏长按左键唤出。
-    pub fn uses_taskbar_long_press(self) -> bool {
-        matches!(self, Self::TaskbarLongPress | Self::Both)
+    /// 是否启用任务栏左键双击唤出。
+    pub fn uses_taskbar_double_click(self) -> bool {
+        matches!(self, Self::TaskbarDoubleClick | Self::Both)
     }
 
     /// 是否启用全局键盘热键唤出。
@@ -51,30 +109,28 @@ impl TriggerMode {
     /// 设置页展示名称。
     pub fn label(self) -> &'static str {
         match self {
-            Self::TaskbarLongPress => "任务栏长按左键",
+            Self::TaskbarDoubleClick => "任务栏双击左键",
             Self::KeyboardHotkey => "键盘热键",
             Self::Both => "同时启用",
         }
     }
 }
 
-/// 供 serde 反序列化默认长按时长使用。
-fn default_taskbar_hold_ms() -> u64 {
-    DEFAULT_TASKBAR_HOLD_MS
-}
-
 /// 持久化配置。旧文件里的 `folders` 会在读取后并入 `items`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// 呼出方式（默认任务栏长按左键）。
+    /// 呼出方式（默认任务栏双击左键）。
     #[serde(default)]
     pub trigger_mode: TriggerMode,
-    /// 任务栏长按左键唤出时长（毫秒）。
-    #[serde(default = "default_taskbar_hold_ms")]
-    pub taskbar_hold_ms: u64,
     /// 全局热键，例如 `alt+Space`。
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    /// 外观主题模式（默认跟随 Windows）。
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// 界面配色方案（默认晴空蓝）。
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
     /// 用户添加的程序、文件夹和文件。
     #[serde(default)]
     pub items: Vec<Shortcut>,
@@ -171,8 +227,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             trigger_mode: TriggerMode::default(),
-            taskbar_hold_ms: DEFAULT_TASKBAR_HOLD_MS,
             hotkey: DEFAULT_HOTKEY.to_string(),
+            theme_mode: ThemeMode::default(),
+            color_scheme: ColorScheme::default(),
             items: Vec::new(),
             recents: Vec::new(),
             categories: CategoryLists::default(),
@@ -214,9 +271,6 @@ impl Config {
         for folder in legacy {
             config.add(folder.name, folder.path, ShortcutKind::Folder);
         }
-        config.taskbar_hold_ms = config
-            .taskbar_hold_ms
-            .clamp(MIN_TASKBAR_HOLD_MS, MAX_TASKBAR_HOLD_MS);
         config
     }
 
@@ -363,12 +417,6 @@ impl Config {
             }
         }
         true
-    }
-
-    /// 设置并钳制任务栏长按时长（毫秒）。
-    pub fn set_taskbar_hold_ms(&mut self, ms: u64) -> u64 {
-        self.taskbar_hold_ms = ms.clamp(MIN_TASKBAR_HOLD_MS, MAX_TASKBAR_HOLD_MS);
-        self.taskbar_hold_ms
     }
 
     /// 按路径移除项目。
@@ -590,22 +638,27 @@ path = "C:/Users/Public"
     }
 
     #[test]
-    fn trigger_mode_defaults_to_taskbar_long_press_and_clamps_hold_ms() {
+    fn trigger_mode_defaults_to_taskbar_double_click_and_reads_legacy_alias() {
         let raw = r#"
 hotkey = "alt+Space"
 recents = []
 "#;
-        let mut config: Config = toml::from_str(raw).unwrap();
-        assert_eq!(config.trigger_mode, TriggerMode::TaskbarLongPress);
-        assert_eq!(config.taskbar_hold_ms, DEFAULT_TASKBAR_HOLD_MS);
+        let config: Config = toml::from_str(raw).unwrap();
+        assert_eq!(config.trigger_mode, TriggerMode::TaskbarDoubleClick);
 
-        assert_eq!(config.set_taskbar_hold_ms(50), MIN_TASKBAR_HOLD_MS);
-        assert_eq!(config.set_taskbar_hold_ms(5000), MAX_TASKBAR_HOLD_MS);
-        config.trigger_mode = TriggerMode::Both;
-        let saved = toml::to_string_pretty(&config).unwrap();
+        let legacy = r#"
+trigger_mode = "taskbar_long_press"
+taskbar_hold_ms = 450
+hotkey = "alt+Space"
+recents = []
+"#;
+        let mut migrated: Config = toml::from_str(legacy).unwrap();
+        assert_eq!(migrated.trigger_mode, TriggerMode::TaskbarDoubleClick);
+
+        migrated.trigger_mode = TriggerMode::Both;
+        let saved = toml::to_string_pretty(&migrated).unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();
         assert_eq!(reloaded.trigger_mode, TriggerMode::Both);
-        assert_eq!(reloaded.taskbar_hold_ms, MAX_TASKBAR_HOLD_MS);
     }
 
     #[test]
@@ -629,5 +682,23 @@ recents = []
         assert!(legacy.join(FILE_NAME).is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_preferences_default_and_roundtrip() {
+        let raw = r#"
+hotkey = "alt+Space"
+recents = []
+"#;
+        let mut config: Config = toml::from_str(raw).unwrap();
+        assert_eq!(config.theme_mode, ThemeMode::System);
+        assert_eq!(config.color_scheme, ColorScheme::SkyBlue);
+
+        config.theme_mode = ThemeMode::Dark;
+        config.color_scheme = ColorScheme::Emerald;
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(reloaded.color_scheme, ColorScheme::Emerald);
     }
 }
