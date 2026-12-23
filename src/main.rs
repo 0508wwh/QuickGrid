@@ -18,6 +18,7 @@ fn main() -> eframe::Result {
         }
     };
 
+    let start_hidden = core::autostart::is_silent_launch();
     let (width, height, rgba) = core::icon::brand_icon_rgba();
     let viewport = egui::ViewportBuilder::default()
         .with_title("QuickGrid")
@@ -25,7 +26,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([780.0, 520.0])
         .with_decorations(false)
         .with_always_on_top()
-        .with_visible(true)
+        .with_visible(!start_hidden)
         .with_taskbar(true)
         .with_icon(egui::IconData { rgba, width, height })
         .with_app_id("QuickGrid.Launcher");
@@ -37,7 +38,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "QuickGrid",
         options,
-        Box::new(|cc| Ok(Box::new(LauncherApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, !start_hidden)))),
     )
 }
 

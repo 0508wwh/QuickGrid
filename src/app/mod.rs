@@ -11,6 +11,7 @@ use eframe::egui::{
 pub mod theme;
 pub mod widgets;
 
+use crate::core::autostart;
 use crate::core::config::{
     self, ColorScheme, Config, Shortcut, ShortcutKind, ThemeMode, TriggerMode,
 };
@@ -126,11 +127,13 @@ pub struct LauncherApp {
     active_theme: theme::ResolvedTheme,
     /// 上次检查 Windows 系统深浅色的时间。
     last_theme_check: Instant,
+    /// 当前是否已开启 Windows 开机自启动。
+    autostart_enabled: bool,
 }
 
 impl LauncherApp {
     /// 创建应用并按用户配置应用动态主题（默认跟随 Windows 浅色/深色模式）。
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_visible: bool) -> Self {
         install_cjk_font(&cc.egui_ctx);
         let config = Config::load(&config::config_path());
         let active_theme = theme::resolve(&cc.egui_ctx, config.theme_mode, config.color_scheme);
@@ -169,7 +172,7 @@ impl LauncherApp {
             proxy: ProxyPanel::new(),
             icons: IconCache::default(),
             allow_exit: false,
-            window_visible: true,
+            window_visible: start_visible,
             taskbar_icon_set: false,
             search: String::new(),
             selected_categories: [CategoryFilter::All, CategoryFilter::All, CategoryFilter::All],
@@ -178,6 +181,7 @@ impl LauncherApp {
             tile_rename: None,
             active_theme,
             last_theme_check: Instant::now(),
+            autostart_enabled: autostart::is_enabled(),
         }
     }
 
@@ -218,6 +222,29 @@ impl LauncherApp {
         self.sync_theme(ctx, true);
         self.status = format!("配色方案已改为：{}", scheme.label());
         self.status_ok = true;
+    }
+
+    /// 开启或关闭 Windows 开机自启动（读写当前用户 Run 注册表项）。
+    fn apply_autostart(&mut self, enabled: bool) {
+        if self.autostart_enabled == enabled {
+            return;
+        }
+        match autostart::set_enabled(enabled) {
+            Ok(()) => {
+                self.autostart_enabled = autostart::is_enabled();
+                self.status = if self.autostart_enabled {
+                    "已开启开机自启动（登录后静默驻留托盘）".to_owned()
+                } else {
+                    "已关闭开机自启动".to_owned()
+                };
+                self.status_ok = true;
+            }
+            Err(error) => {
+                self.autostart_enabled = autostart::is_enabled();
+                self.status = error;
+                self.status_ok = false;
+            }
+        }
     }
 
     /// 打开路径。成功后记入最近使用并隐藏窗口。
@@ -360,6 +387,8 @@ impl LauncherApp {
                 }
                 if page == Page::GeminiProxy {
                     self.proxy.on_show();
+                } else if page == Page::Settings {
+                    self.autostart_enabled = autostart::is_enabled();
                 }
             }
         };
@@ -751,6 +780,7 @@ impl LauncherApp {
         let mut next_theme_mode = None;
         let mut next_color_scheme = None;
         let mut next_mode = None;
+        let mut next_autostart = None;
         let mut save_hotkey = false;
         let mut open_data_dir = false;
 
@@ -766,7 +796,7 @@ impl LauncherApp {
                     // 分组 1：外观与主题
                     let theme_badge = self.active_theme.badge_label();
                     settings_card(ui, "外观与主题", Some((theme_badge.as_str(), p.accent)), |ui| {
-                        settings_row(ui, "外观模式", |ui| {
+                        settings_row(ui, "外观模式", 26.0, |ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -792,7 +822,7 @@ impl LauncherApp {
                         });
 
                         settings_divider(ui);
-                        settings_row(ui, "配色方案", |ui| {
+                        settings_row(ui, "配色方案", 28.0, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                 for scheme in ColorScheme::ALL {
@@ -816,7 +846,7 @@ impl LauncherApp {
                         p.danger_fg
                     };
                     settings_card(ui, "呼出方式", Some((badge_text, badge_color)), |ui| {
-                        settings_row(ui, "触发方式", |ui| {
+                        settings_row(ui, "触发方式", 26.0, |ui| {
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -846,7 +876,7 @@ impl LauncherApp {
 
                         if self.config.trigger_mode.uses_keyboard_hotkey() {
                             settings_divider(ui);
-                            settings_row(ui, "全局热键", |ui| {
+                            settings_row(ui, "全局热键", 32.0, |ui| {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         let edit = egui::TextEdit::singleline(&mut self.hotkey_draft)
@@ -899,29 +929,31 @@ impl LauncherApp {
 
                     // 分组 3：窗口与托盘行为
                     settings_card(ui, "窗口与托盘", None, |ui| {
-                        settings_row(ui, "弹出位置", |ui| {
-                            ui.label(
-                                RichText::new("自动在当前光标所在显示器弹出")
-                                    .size(12.5)
-                                    .color(p.text),
-                            );
+                        settings_row(ui, "开机自启动", 26.0, |ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    if category_chip(ui, "开启", self.autostart_enabled).clicked() {
+                                        next_autostart = Some(true);
+                                    }
+                                    if category_chip(ui, "关闭", !self.autostart_enabled).clicked() {
+                                        next_autostart = Some(false);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("登录 Windows 后自动在后台启动并驻留托盘，不主动弹出窗口。")
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                            });
                         });
                         settings_divider(ui);
-                        settings_row(ui, "快速隐藏", |ui| {
-                            ui.label(
-                                RichText::new("按 Esc 键或点击顶部「隐藏」收起到系统托盘")
-                                    .size(12.5)
-                                    .color(p.text),
-                            );
-                        });
+                        settings_text_row(ui, "弹出位置", "自动在当前光标所在显示器弹出");
                         settings_divider(ui);
-                        settings_row(ui, "托盘操作", |ui| {
-                            ui.label(
-                                RichText::new("单击托盘图标切换窗口，右键选择「退出」结束程序")
-                                    .size(12.5)
-                                    .color(p.text),
-                            );
-                        });
+                        settings_text_row(ui, "快速隐藏", "按 Esc 键或点击顶部「隐藏」收起到系统托盘");
+                        settings_divider(ui);
+                        settings_text_row(ui, "托盘操作", "单击托盘图标切换窗口，右键选择「退出」结束程序");
                     });
 
                     ui.add_space(12.0);
@@ -933,13 +965,15 @@ impl LauncherApp {
                     let file_count = self.config.of_kind(ShortcutKind::File).len();
                     let recent_count = self.config.recents.len();
                     settings_card(ui, "数据与配置", None, |ui| {
-                        settings_row(ui, "配置文件", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(cfg_path.display().to_string())
-                                        .size(12.0)
-                                        .color(p.text),
-                                );
+                        settings_row(ui, "配置文件", 30.0, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(30.0);
+                                let path_text = cfg_path.display().to_string();
+                                ui.add(
+                                    egui::Label::new(RichText::new(&path_text).size(12.0).color(p.text))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&path_text);
                                 ui.add_space(6.0);
                                 if secondary_button(ui, "打开数据目录").clicked() {
                                     open_data_dir = true;
@@ -947,15 +981,13 @@ impl LauncherApp {
                             });
                         });
                         settings_divider(ui);
-                        settings_row(ui, "当前收录", |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "程序 {app_count} 项 · 文件夹 {folder_count} 项 · 文件 {file_count} 项 · 最近 {recent_count} 条"
-                                ))
-                                .size(12.5)
-                                .color(p.text),
-                            );
-                        });
+                        settings_text_row(
+                            ui,
+                            "当前收录",
+                            &format!(
+                                "程序 {app_count} 项 · 文件夹 {folder_count} 项 · 文件 {file_count} 项 · 最近 {recent_count} 条"
+                            ),
+                        );
                     });
                 });
         });
@@ -966,6 +998,8 @@ impl LauncherApp {
             self.apply_color_scheme(ui.ctx(), scheme);
         } else if let Some(mode) = next_mode {
             self.apply_trigger_mode(mode);
+        } else if let Some(enabled) = next_autostart {
+            self.apply_autostart(enabled);
         } else if save_hotkey {
             self.apply_hotkey();
         } else if open_data_dir {
@@ -983,7 +1017,7 @@ impl LauncherApp {
 
     /// 把品牌图标设到当前窗口，任务栏和 Alt-Tab 才会换掉默认图标。
     fn ensure_taskbar_icon(&mut self) {
-        if self.taskbar_icon_set {
+        if self.taskbar_icon_set || !self.window_visible {
             return;
         }
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1589,12 +1623,17 @@ fn settings_card(
         });
 }
 
-/// 设置页分组卡片内的规范左右双列行（左侧固定标签列，右侧控件列）。
-fn settings_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+/// 设置页分组卡片内的规范左右双列行（左侧标签按右侧首行控件高度垂直居中对齐）。
+fn settings_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    first_line_height: f32,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
     let p = theme::of(ui);
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(104.0, 24.0),
+            Vec2::new(104.0, first_line_height),
             egui::Layout::left_to_right(Align::Center),
             |ui| {
                 ui.label(RichText::new(label).size(12.5).color(p.muted));
@@ -1604,6 +1643,20 @@ fn settings_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut eg
             ui.set_width(ui.available_width());
             add_control(ui);
         });
+    });
+}
+
+/// 设置页纯文本说明行（左右两列共用 22px 行高垂直居中对齐）。
+fn settings_text_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    let p = theme::of(ui);
+    settings_row(ui, label, 22.0, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 22.0),
+            egui::Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(value).size(12.5).color(p.text));
+            },
+        );
     });
 }
 
