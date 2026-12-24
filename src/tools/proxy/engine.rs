@@ -114,6 +114,11 @@ impl ProxyEngine {
         &self.data_dir
     }
 
+    /// 内核目录路径。
+    pub fn core_dir(&self) -> &Path {
+        &self.core_dir
+    }
+
     /// 是否存在本地订阅缓存。
     pub fn has_cache(&self) -> bool {
         self.cache_path.exists()
@@ -140,7 +145,9 @@ impl ProxyEngine {
     }
 
     /// 确保内核文件 `mihomo.exe` 和 `wintun.dll` 就绪。
+    /// 优先复用已存在文件，其次从程序同目录 `data\core` 复制，最后自动解压构建期内嵌内核。
     pub fn ensure_core(&self) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.core_dir);
         let mut roots = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -150,14 +157,22 @@ impl ProxyEngine {
 
         for name in ["mihomo.exe", "wintun.dll"] {
             let target = self.core_dir.join(name);
-            if target.exists() {
+            if target.is_file() && fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
                 continue;
             }
-            let Some(source) = roots.iter().map(|r| r.join(name)).find(|p| p.exists()) else {
-                return Err(format!("找不到内核文件：{name}（请确认已放入 {}）", self.core_dir.display()));
-            };
-            fs::copy(&source, &target)
-                .map_err(|e| format!("复制内核文件 {name} 失败：{e}"))?;
+            if let Some(source) = roots.iter().map(|r| r.join(name)).find(|p| p.is_file()) {
+                fs::copy(&source, &target)
+                    .map_err(|e| format!("复制内核文件 {name} 失败：{e}"))?;
+                continue;
+            }
+            if let Some(gz_bytes) = embedded_core_gz(name) {
+                extract_gzip_to_file(gz_bytes, &target)?;
+                continue;
+            }
+            return Err(format!(
+                "找不到内核文件：{name}（请确认已放入 {}）",
+                self.core_dir.display()
+            ));
         }
         Ok(())
     }
@@ -675,6 +690,55 @@ fn encode_uri_component(input: &str) -> String {
 #[allow(dead_code)]
 fn _unused_map_guard(_: &HashMap<String, String>) {}
 
+#[cfg(embedded_proxy_core)]
+const EMBEDDED_MIHOMO_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mihomo.exe.gz"));
+#[cfg(embedded_proxy_core)]
+const EMBEDDED_WINTUN_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wintun.dll.gz"));
+
+/// 返回构建期压缩内嵌的内核文件字节（未内嵌时返回 None）。
+fn embedded_core_gz(name: &str) -> Option<&'static [u8]> {
+    #[cfg(embedded_proxy_core)]
+    {
+        match name {
+            "mihomo.exe" => Some(EMBEDDED_MIHOMO_GZ),
+            "wintun.dll" => Some(EMBEDDED_WINTUN_GZ),
+            _ => None,
+        }
+    }
+    #[cfg(not(embedded_proxy_core))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// 将内嵌 gzip 字节流原子解压到目标路径，避免中途失败留下残缺文件。
+fn extract_gzip_to_file(gz_bytes: &[u8], target: &Path) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建内核目录 {} 失败：{e}", parent.display()))?;
+    }
+    let tmp = target.with_extension("tmp");
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut out = fs::File::create(&tmp)?;
+        std::io::copy(&mut decoder, &mut out)?;
+        out.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("解压内核文件 {} 失败：{err}", target.display()));
+    }
+    if target.exists() {
+        let _ = fs::remove_file(target);
+    }
+    fs::rename(&tmp, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("写入内核文件 {} 失败：{e}", target.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +784,32 @@ rules:
         assert!(yaml.contains("\n  enable: true\n"));
         assert!(yaml.contains("\n  ipv6: false\n"));
         assert!(yaml.contains("\n    proxies:\n      - \"US - A\"\n"));
+    }
+
+    #[test]
+    fn extract_gzip_writes_target_atomically() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let payload = b"quickgrid-core-payload-test-data";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).unwrap();
+        let gz = encoder.finish().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("quickgrid_test_{}", std::process::id()));
+        let target = dir.join("mihomo.exe");
+        extract_gzip_to_file(&gz, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(!target.with_extension("tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(embedded_proxy_core)]
+    #[test]
+    fn embedded_core_payloads_have_gzip_magic() {
+        for name in ["mihomo.exe", "wintun.dll"] {
+            let bytes = embedded_core_gz(name).expect("应包含内嵌内核字节");
+            assert!(bytes.len() > 100 && bytes[0] == 0x1f && bytes[1] == 0x8b);
+        }
     }
 }

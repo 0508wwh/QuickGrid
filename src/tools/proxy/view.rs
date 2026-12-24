@@ -42,6 +42,8 @@ pub struct ProxyPanel {
     engine: Arc<Mutex<ProxyEngine>>,
     /// 缓存的数据目录路径，避免 UI 线程加锁读取。
     data_dir: PathBuf,
+    /// 缓存的内核目录路径，避免 UI 线程加锁读取。
+    core_dir: PathBuf,
     /// 缓存的内核日志路径，避免 UI 线程加锁读取。
     log_path: PathBuf,
     /// 后台消息接收端。
@@ -100,6 +102,7 @@ impl ProxyPanel {
 
         let selected = pick_default_node(&us_nodes, &settings.node);
         let data_dir = engine.data_dir().to_path_buf();
+        let core_dir = engine.core_dir().to_path_buf();
         let log_path = engine.log_path().to_path_buf();
         let log_offset = std::fs::metadata(&log_path)
             .map(|m| m.len())
@@ -108,6 +111,7 @@ impl ProxyPanel {
         Self {
             engine: Arc::new(Mutex::new(engine)),
             data_dir,
+            core_dir,
             log_path,
             rx,
             tx,
@@ -199,6 +203,12 @@ impl ProxyPanel {
                 };
                 if secondary_button(ui, sub_label).clicked() {
                     self.show_subscription = !self.show_subscription;
+                }
+                if secondary_button(ui, "内核目录").clicked() {
+                    let _ = std::fs::create_dir_all(&self.core_dir);
+                    if let Err(err) = crate::core::launch::open_path(&self.core_dir) {
+                        self.push_log(timestamped(&format!("打开内核目录失败：{err}")));
+                    }
                 }
             });
         });
@@ -689,7 +699,7 @@ fn start_core_flow(
     preferred: &str,
     subscription: &str,
 ) -> Result<(String, Vec<String>), String> {
-    let (chosen, us_nodes) = {
+    let (chosen, us_nodes, core_dir, log_path) = {
         let mut e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
         e.ensure_core()?;
         if !e.has_cache() {
@@ -704,7 +714,12 @@ fn start_core_flow(
         let wanted = pick_default_node(&us_nodes, preferred);
         let chosen = e.write_config(&wanted)?;
         e.start_core()?;
-        (chosen, us_nodes)
+        (
+            chosen,
+            us_nodes,
+            e.core_dir().to_path_buf(),
+            e.log_path().to_path_buf(),
+        )
     };
 
     let _ = tx.send(ProxyEvent::Nodes {
@@ -714,7 +729,11 @@ fn start_core_flow(
 
     let ready = engine.lock().map(|e| e.wait_ready(12)).unwrap_or(false);
     if !ready {
-        return Err("控制器没有在 12 秒内就绪，请检查 data\\core 与 mihomo.log".to_string());
+        return Err(format!(
+            "控制器没有在 12 秒内就绪，请检查内核目录（{}）与日志（{}）",
+            core_dir.display(),
+            log_path.display()
+        ));
     }
     if let Ok(e) = engine.lock() {
         e.select_node(&chosen)?;

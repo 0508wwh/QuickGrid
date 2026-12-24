@@ -3199,6 +3199,7 @@ dependencies = [
  "eframe",
  "egui",
  "embed-resource",
+ "flate2",
  "global-hotkey",
  "known-folders",
  "rfd",

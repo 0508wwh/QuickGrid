@@ -1,21 +1,42 @@
 //! 用系统壳打开程序、快捷方式、文件夹，以及提权启动子进程。
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT};
+use windows::core::{Interface, HSTRING};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::GetDpiForMonitor;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_HIDE, SW_SHOWNORMAL};
 
 /// 打开路径。成功只表示系统接受了请求，不表示目标进程已经出现。
 pub fn open_path(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("目标不存在：{}", path.display()));
+    }
     let operation = HSTRING::from("open");
     let file = HSTRING::from(path.as_os_str());
-    let code = unsafe { ShellExecuteW(None, &operation, &file, None, None, SW_SHOWNORMAL) };
+    // 打开可执行文件或普通文件时以所在目录作为工作目录，避免依赖相对路径的程序启动异常。
+    let work_dir = if path.is_file() {
+        path.parent().map(|dir| HSTRING::from(dir.as_os_str()))
+    } else {
+        None
+    };
+    let code = unsafe {
+        if let Some(dir) = work_dir.as_ref() {
+            ShellExecuteW(None, &operation, &file, None, dir, SW_SHOWNORMAL)
+        } else {
+            ShellExecuteW(None, &operation, &file, None, None, SW_SHOWNORMAL)
+        }
+    };
     // ShellExecute 用返回值小于等于 32 表示失败，不是标准句柄。
     let raw = code.0 as isize;
     if raw <= 32 {
@@ -93,4 +114,148 @@ fn monitor_dpi(monitor: HMONITOR) -> Option<u32> {
     let mut y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()? };
     Some(x)
+}
+
+/// 带启动参数时需保留 `.lnk` 的通用宿主程序（如 UWP 启动器、命令行环境脚本等）。
+const GENERIC_HOST_EXES: &[&str] = &[
+    "explorer.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "control.exe",
+    "rundll32.exe",
+    "msiexec.exe",
+    "mmc.exe",
+    "python.exe",
+    "pythonw.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "conhost.exe",
+    "wt.exe",
+];
+
+/// 将程序路径规范化为目标 `.exe`。
+/// 若输入为 `.lnk` 且指向存在的具体 `.exe`（非带参数的通用宿主），返回目标 `.exe` 路径；否则原样返回。
+pub fn normalize_app_path(path: &Path) -> PathBuf {
+    let is_lnk = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if !is_lnk {
+        return path.to_path_buf();
+    }
+    let Some((target, args)) = resolve_shortcut_target(path) else {
+        return path.to_path_buf();
+    };
+    if should_replace_lnk_with_exe(&target, &args) {
+        target
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// 判断快捷方式目标是否适合替换为直接指向 `.exe`。
+fn should_replace_lnk_with_exe(target: &Path, args: &str) -> bool {
+    if !target.is_file() {
+        return false;
+    }
+    let is_exe = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return false;
+    }
+    if !args.trim().is_empty() {
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if GENERIC_HOST_EXES
+            .iter()
+            .any(|host| file_name.eq_ignore_ascii_case(host))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 通过 Windows Shell COM (`IShellLinkW`) 读取 `.lnk` 快捷方式的目标路径与参数。
+pub fn resolve_shortcut_target(path: &Path) -> Option<(PathBuf, String)> {
+    if !path.is_file() {
+        return None;
+    }
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let should_uninit = if hr.is_ok() {
+        true
+    } else if hr == RPC_E_CHANGED_MODE {
+        false
+    } else {
+        return None;
+    };
+    let _com_guard = ComGuard(should_uninit);
+
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()? };
+    let persist: IPersistFile = link.cast().ok()?;
+    let wide_path = HSTRING::from(path.as_os_str());
+    unsafe { persist.Load(&wide_path, STGM_READ).ok()? };
+
+    let mut target_buf = [0u16; 4096];
+    unsafe { link.GetPath(&mut target_buf, std::ptr::null_mut(), 0).ok()? };
+    let target_len = target_buf
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(target_buf.len());
+    if target_len == 0 {
+        return None;
+    }
+    let target = PathBuf::from(OsString::from_wide(&target_buf[..target_len]));
+
+    let mut args_buf = [0u16; 4096];
+    let args = if unsafe { link.GetArguments(&mut args_buf) }.is_ok() {
+        let args_len = args_buf
+            .iter()
+            .position(|c| *c == 0)
+            .unwrap_or(args_buf.len());
+        String::from_utf16_lossy(&args_buf[..args_len])
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    Some((target, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_host_with_args_keeps_lnk_while_regular_app_resolves_to_exe() {
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        let explorer = Path::new(r"C:\Windows\explorer.exe");
+        if notepad.is_file() {
+            assert!(should_replace_lnk_with_exe(notepad, ""));
+            assert!(should_replace_lnk_with_exe(
+                notepad,
+                "--source-shortcut-location=start-menu"
+            ));
+        }
+        if explorer.is_file() {
+            assert!(!should_replace_lnk_with_exe(
+                explorer,
+                "shell:AppsFolder\\OpenAI.Codex!App"
+            ));
+            assert!(should_replace_lnk_with_exe(explorer, ""));
+        }
+    }
 }

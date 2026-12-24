@@ -9,10 +9,12 @@ path = "src/main.rs"
 
 [build-dependencies]
 embed-resource = "3.0.12"
+flate2 = "1.1"
 
 [dependencies]
 eframe = "0.38.1"
 egui = "0.38.1"
+flate2 = "1.1"
 global-hotkey = "0.11.0"
 known-folders = "1.4.2"
 rfd = "0.18.0"

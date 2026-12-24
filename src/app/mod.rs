@@ -262,7 +262,7 @@ impl LauncherApp {
         }
     }
 
-    /// 选择并添加一个程序、文件夹或文件；若当前选中具体类别，则自动归入该类别。
+    /// 选择并添加一个程序、文件夹或文件；程序快捷方式会自动解析为目标 `.exe`，若已存在则去重更新。
     fn add_current(&mut self) {
         let Some(kind) = self.page.kind() else {
             return;
@@ -270,9 +270,14 @@ impl LauncherApp {
         let Some(path) = pick_path(kind) else {
             return;
         };
-        let name = path
+        let resolved_path = if kind == ShortcutKind::App {
+            launch::normalize_app_path(&path)
+        } else {
+            path
+        };
+        let name = resolved_path
             .file_stem()
-            .or_else(|| path.file_name())
+            .or_else(|| resolved_path.file_name())
             .and_then(|name| name.to_str())
             .unwrap_or(kind.label())
             .to_string();
@@ -280,10 +285,16 @@ impl LauncherApp {
             CategoryFilter::Named(cat) => cat.clone(),
             CategoryFilter::All | CategoryFilter::Uncategorized => String::new(),
         };
-        self.config.add_with_category(name, path, kind, category);
+        let existed = self.config.contains_path(&resolved_path);
+        self.config
+            .add_with_category(name, resolved_path, kind, category);
         self.search.clear();
         let _ = self.config.save(&config::config_path());
-        self.status = format!("已添加{}", kind.label());
+        self.status = if existed {
+            format!("该{}已存在，已更新信息", kind.label())
+        } else {
+            format!("已添加{}", kind.label())
+        };
         self.status_ok = true;
     }
 
@@ -409,7 +420,12 @@ impl LauncherApp {
     fn recent_items(&self) -> Vec<Shortcut> {
         self.config.recents.iter().map(|key| {
             let path = PathBuf::from(key);
-            if let Some(item) = self.config.items.iter().find(|item| item.path == path) {
+            if let Some(item) = self
+                .config
+                .items
+                .iter()
+                .find(|item| config::paths_equal(&item.path, &path))
+            {
                 return item.clone();
             }
             Shortcut {

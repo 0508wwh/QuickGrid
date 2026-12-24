@@ -49,7 +49,7 @@
 - 快捷项配置与日志：`%APPDATA%\QuickGrid\`（首次启动时若本机存在旧版 `%APPDATA%\Kuaijie\` 且尚未创建新目录，会自动将 `config.toml` 与 `proxy\` 复制迁移到新目录，原旧目录保持不变）
 - 代理工具内核与缓存：`%APPDATA%\QuickGrid\proxy\`（`core\mihomo.exe`、`core\wintun.dll`、`core\config.yaml`、`settings.json`、`sub_cache.yaml`、`userinfo.txt`、`mihomo.log`）
 
-> 首次启动时若上述代理文件不存在，会自动从程序同目录的 `data` 目录补齐。
+> 首次启动代理时，若 `%APPDATA%\QuickGrid\proxy\core\` 缺少 `mihomo.exe` / `wintun.dll`，会依次尝试从程序同目录 `data\core` 复制，或自动解压构建期内嵌的压缩内核，单文件拷贝到其他电脑也可直接使用。
 
 ## 构建与测试
 
@@ -59,4 +59,4 @@ cargo test
 cargo build --release
 ```
 
-产物位于 `target\release\QuickGrid.exe`。
+构建脚本会按 `QUICKGRID_CORE_DIR` → `assets\core` → `%APPDATA%\QuickGrid\proxy\core` 顺序查找 `mihomo.exe` 与 `wintun.dll`，压缩后内嵌到单文件产物 `target\release\QuickGrid.exe` 中。

@@ -271,6 +271,9 @@ impl Config {
         for folder in legacy {
             config.add(folder.name, folder.path, ShortcutKind::Folder);
         }
+        if config.normalize_app_shortcuts() {
+            let _ = config.save(path);
+        }
         config
     }
 
@@ -288,7 +291,7 @@ impl Config {
         self.add_with_category(name, path, kind, String::new());
     }
 
-    /// 添加项目并指定类别。同路径已存在时更新名称、类型与非空类别。
+    /// 添加项目并指定类别。程序快捷方式会自动解析为目标 `.exe`，同路径已存在时更新而非重复添加。
     pub fn add_with_category(
         &mut self,
         name: String,
@@ -296,13 +299,23 @@ impl Config {
         kind: ShortcutKind,
         category: String,
     ) {
+        let path = if kind == ShortcutKind::App {
+            crate::core::launch::normalize_app_path(&path)
+        } else {
+            path
+        };
         let name = name.trim().to_string();
         let category = category.trim().to_string();
         if name.is_empty() || !path.exists() {
             return;
         }
-        if let Some(existing) = self.items.iter_mut().find(|item| item.path == path) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|item| paths_equal(&item.path, &path))
+        {
             existing.name = name;
+            existing.path = path;
             existing.kind = kind;
             if !category.is_empty() {
                 existing.category = category.clone();
@@ -321,11 +334,68 @@ impl Config {
         });
     }
 
+    /// 检查配置中是否已存在指定路径（Windows 路径大小写不敏感）。
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.items.iter().any(|item| paths_equal(&item.path, path))
+    }
+
+    /// 将已收录的程序 `.lnk` 规范化为目标 `.exe`，并按规范化路径去重（保留靠前项的名称与分类）。
+    /// 返回是否有实际变更。
+    pub fn normalize_app_shortcuts(&mut self) -> bool {
+        let mut changed = false;
+        let mut deduped: Vec<Shortcut> = Vec::with_capacity(self.items.len());
+        for mut item in std::mem::take(&mut self.items) {
+            if item.kind == ShortcutKind::App {
+                let resolved = crate::core::launch::normalize_app_path(&item.path);
+                if resolved != item.path {
+                    item.path = resolved;
+                    changed = true;
+                }
+            }
+            if let Some(existing) = deduped
+                .iter_mut()
+                .find(|entry| entry.kind == item.kind && paths_equal(&entry.path, &item.path))
+            {
+                if existing.category.trim().is_empty() && !item.category.trim().is_empty() {
+                    existing.category = item.category;
+                }
+                changed = true;
+            } else {
+                deduped.push(item);
+            }
+        }
+        self.items = deduped;
+
+        let mut new_recents: Vec<String> = Vec::with_capacity(self.recents.len());
+        for raw in std::mem::take(&mut self.recents) {
+            let orig = PathBuf::from(&raw);
+            let resolved = crate::core::launch::normalize_app_path(&orig);
+            let resolved_str = resolved.to_string_lossy().to_string();
+            if resolved_str != raw {
+                changed = true;
+            }
+            if new_recents
+                .iter()
+                .any(|existing| paths_equal(Path::new(existing), &resolved))
+            {
+                changed = true;
+            } else {
+                new_recents.push(resolved_str);
+            }
+        }
+        self.recents = new_recents;
+        changed
+    }
+
     /// 更新指定路径项目的类别。传入空串表示移至「未分类」。
     pub fn set_category(&mut self, path: &Path, category: &str) {
         let category = category.trim().to_string();
         let mut matched_kind = None;
-        if let Some(existing) = self.items.iter_mut().find(|item| item.path == path) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|item| paths_equal(&item.path, path))
+        {
             existing.category = category.clone();
             matched_kind = Some(existing.kind);
         }
@@ -421,9 +491,9 @@ impl Config {
 
     /// 按路径移除项目。
     pub fn remove(&mut self, path: &Path) {
-        self.items.retain(|item| item.path != path);
-        let key = path.to_string_lossy();
-        self.recents.retain(|item| item != key.as_ref());
+        self.items.retain(|item| !paths_equal(&item.path, path));
+        self.recents
+            .retain(|item| !paths_equal(Path::new(item), path));
     }
 
     /// 重命名指定路径项目的显示名称（不修改磁盘文件或文件夹）。
@@ -432,7 +502,11 @@ impl Config {
         if trimmed.is_empty() {
             return Err("名称不能为空");
         }
-        let Some(existing) = self.items.iter_mut().find(|item| item.path == path) else {
+        let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|item| paths_equal(&item.path, path))
+        else {
             return Err("项目不存在");
         };
         existing.name = trimmed.to_string();
@@ -472,10 +546,28 @@ impl Config {
     /// 把成功打开的路径记到最前，并去掉更早的重复项。
     pub fn remember(&mut self, path: &Path) {
         let key = path.to_string_lossy().to_string();
-        self.recents.retain(|item| item != &key);
+        self.recents
+            .retain(|item| !paths_equal(Path::new(item), path));
         self.recents.insert(0, key);
         self.recents.truncate(MAX_RECENTS);
     }
+}
+
+/// 规范化 Windows 路径并做大小写不敏感比较，防止斜杠或大小写差异导致重复收录。
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    normalize_path_key(a) == normalize_path_key(b)
+}
+
+/// 生成用于相等比较的规范路径键。
+fn normalize_path_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
 }
 
 /// 程序数据目录：固定使用 `%APPDATA%\QuickGrid`。
@@ -700,5 +792,38 @@ recents = []
         let reloaded: Config = toml::from_str(&saved).unwrap();
         assert_eq!(reloaded.theme_mode, ThemeMode::Dark);
         assert_eq!(reloaded.color_scheme, ColorScheme::Emerald);
+    }
+
+    #[test]
+    fn paths_equal_ignores_case_and_slashes() {
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\App\app.exe"),
+            Path::new("c:/program files/app/APP.EXE")
+        ));
+        assert!(paths_equal(
+            Path::new(r"\\?\D:\Tools\"),
+            Path::new(r"d:\tools")
+        ));
+    }
+
+    #[test]
+    fn normalize_app_shortcuts_deduplicates_case_insensitively() {
+        let mut config = Config::default();
+        config.items.push(Shortcut {
+            name: "Cursor".to_string(),
+            path: PathBuf::from(r"C:\Apps\Cursor\Cursor.exe"),
+            kind: ShortcutKind::App,
+            category: "AI 与开发".to_string(),
+        });
+        config.items.push(Shortcut {
+            name: "Cursor 重复".to_string(),
+            path: PathBuf::from(r"c:\apps\cursor\cursor.exe"),
+            kind: ShortcutKind::App,
+            category: "其他".to_string(),
+        });
+        assert!(config.normalize_app_shortcuts());
+        assert_eq!(config.items.len(), 1);
+        assert_eq!(config.items[0].name, "Cursor");
+        assert_eq!(config.items[0].category, "AI 与开发");
     }
 }
