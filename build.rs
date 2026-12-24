@@ -1,4 +1,4 @@
-//! 构建脚本：嵌入应用图标，并在本机存在代理内核文件时压缩内嵌到可执行文件中。
+//! 构建脚本：嵌入应用图标，并将代理内核压缩载荷内嵌到可执行文件中。
 
 use std::env;
 use std::fs::{self, File};
@@ -11,6 +11,14 @@ use flate2::Compression;
 
 /// 需要内嵌的代理内核文件名。
 const CORE_FILES: &[&str] = &["mihomo.exe", "wintun.dll"];
+
+/// 内核源目录类型。
+enum CoreSource {
+    /// 未压缩的原始二进制文件（构建期 gzip 压缩）。
+    Raw(PathBuf),
+    /// 预压缩的 `.gz` 载荷（构建期直接复用）。
+    Precompressed(PathBuf),
+}
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(embedded_proxy_core)");
@@ -36,45 +44,84 @@ fn embed_icon(manifest_dir: &Path) {
     }
 }
 
-/// 查找并压缩内嵌 mihomo.exe 与 wintun.dll，使单文件 exe 在新电脑上可直接运行。
+/// 查找并内嵌 mihomo.exe 与 wintun.dll（支持预压缩 `.gz` 或原始文件），使单文件 exe 在新电脑上可直接运行。
 fn embed_proxy_core(manifest_dir: &Path) {
-    let Some(core_dir) = find_core_source_dir(manifest_dir) else {
+    let Some(source) = find_core_source(manifest_dir) else {
         println!(
-            "cargo:warning=未找到代理内核目录（mihomo.exe / wintun.dll），本次构建不包含内嵌内核"
+            "cargo:warning=未找到代理内核目录（mihomo.exe / wintun.dll 或对应 .gz），本次构建不包含内嵌内核"
         );
         return;
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("构建脚本应拿到 OUT_DIR"));
-    for name in CORE_FILES {
-        let src = core_dir.join(name);
-        println!("cargo:rerun-if-changed={}", src.display());
-        let dst = out_dir.join(format!("{name}.gz"));
-        compress_if_changed(&src, &dst)
-            .unwrap_or_else(|e| panic!("压缩内嵌内核文件 {} 失败：{e}", src.display()));
+    match source {
+        CoreSource::Raw(core_dir) => {
+            for name in CORE_FILES {
+                let src = core_dir.join(name);
+                println!("cargo:rerun-if-changed={}", src.display());
+                let dst = out_dir.join(format!("{name}.gz"));
+                compress_if_changed(&src, &dst)
+                    .unwrap_or_else(|e| panic!("压缩内嵌内核文件 {} 失败：{e}", src.display()));
+            }
+        }
+        CoreSource::Precompressed(core_dir) => {
+            for name in CORE_FILES {
+                let src = core_dir.join(format!("{name}.gz"));
+                println!("cargo:rerun-if-changed={}", src.display());
+                let dst = out_dir.join(format!("{name}.gz"));
+                copy_if_changed(&src, &dst)
+                    .unwrap_or_else(|e| panic!("复制预压缩内核文件 {} 失败：{e}", src.display()));
+            }
+        }
     }
     println!("cargo:rustc-cfg=embedded_proxy_core");
 }
 
-/// 按优先级查找包含完整内核文件的源目录：环境变量 > assets/core > %APPDATA%\QuickGrid\proxy\core。
-fn find_core_source_dir(manifest_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
+/// 按优先级查找内核源：QUICKGRID_CORE_DIR > 仓库 assets/core（原始文件优先于 .gz） > %APPDATA%\QuickGrid\proxy\core。
+fn find_core_source(manifest_dir: &Path) -> Option<CoreSource> {
     if let Ok(dir) = env::var("QUICKGRID_CORE_DIR") {
         if !dir.trim().is_empty() {
-            candidates.push(PathBuf::from(dir));
+            let path = PathBuf::from(dir);
+            if has_raw_core(&path) {
+                return Some(CoreSource::Raw(path));
+            }
+            if has_gz_core(&path) {
+                return Some(CoreSource::Precompressed(path));
+            }
         }
     }
-    candidates.push(manifest_dir.join("assets").join("core"));
-    if let Ok(appdata) = env::var("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("QuickGrid").join("proxy").join("core"));
+
+    let repo_core = manifest_dir.join("assets").join("core");
+    if has_raw_core(&repo_core) {
+        return Some(CoreSource::Raw(repo_core));
     }
-    candidates
-        .into_iter()
-        .find(|dir| CORE_FILES.iter().all(|name| dir.join(name).is_file()))
+    if has_gz_core(&repo_core) {
+        return Some(CoreSource::Precompressed(repo_core));
+    }
+
+    if let Ok(appdata) = env::var("APPDATA") {
+        let appdata_core = PathBuf::from(appdata).join("QuickGrid").join("proxy").join("core");
+        if has_raw_core(&appdata_core) {
+            return Some(CoreSource::Raw(appdata_core));
+        }
+    }
+    None
 }
 
-/// 仅在源文件变更或缓存缺失时执行 gzip 压缩，避免增量构建重复压缩大文件。
-fn compress_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
+/// 判断目录中是否存在完整的未压缩内核文件。
+fn has_raw_core(dir: &Path) -> bool {
+    CORE_FILES.iter().all(|name| dir.join(name).is_file())
+}
+
+/// 判断目录中是否存在完整的预压缩 `.gz` 内核文件。
+fn has_gz_core(dir: &Path) -> bool {
+    CORE_FILES
+        .iter()
+        .all(|name| dir.join(format!("{name}.gz")).is_file())
+}
+
+/// 生成用于增量构建判定的源文件指纹。
+fn file_stamp(src: &Path) -> io::Result<String> {
     let meta = fs::metadata(src)?;
     let mtime = meta
         .modified()
@@ -82,9 +129,13 @@ fn compress_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let stamp = format!("{}|{}|{mtime}", src.display(), meta.len());
-    let stamp_path = dst.with_extension("gz.stamp");
+    Ok(format!("{}|{}|{mtime}", src.display(), meta.len()))
+}
 
+/// 仅在源文件变更或缓存缺失时执行 gzip 压缩，避免增量构建重复压缩大文件。
+fn compress_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
+    let stamp = file_stamp(src)?;
+    let stamp_path = dst.with_extension("gz.stamp");
     if dst.is_file() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
         return Ok(());
     }
@@ -94,6 +145,19 @@ fn compress_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
     let mut encoder = GzEncoder::new(output, Compression::default());
     io::copy(&mut input, &mut encoder)?;
     encoder.finish()?;
+    fs::write(&stamp_path, stamp)?;
+    Ok(())
+}
+
+/// 仅在预压缩文件变更或缓存缺失时复制到 OUT_DIR。
+fn copy_if_changed(src: &Path, dst: &Path) -> io::Result<()> {
+    let stamp = file_stamp(src)?;
+    let stamp_path = dst.with_extension("gz.stamp");
+    if dst.is_file() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str()) {
+        return Ok(());
+    }
+
+    fs::copy(src, dst)?;
     fs::write(&stamp_path, stamp)?;
     Ok(())
 }

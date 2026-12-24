@@ -59,4 +59,4 @@ cargo test
 cargo build --release
 ```
 
-构建脚本会按 `QUICKGRID_CORE_DIR` → `assets\core` → `%APPDATA%\QuickGrid\proxy\core` 顺序查找 `mihomo.exe` 与 `wintun.dll`，压缩后内嵌到单文件产物 `target\release\QuickGrid.exe` 中。
+仓库 `assets\core` 目录已内置预压缩的 `mihomo.exe.gz` 与 `wintun.dll.gz`，任意电脑拉取代码后直接构建即可生成包含内嵌内核的单文件 `target\release\QuickGrid.exe`。构建脚本按 `QUICKGRID_CORE_DIR` → `assets\core`（原始文件优先于 `.gz`） → `%APPDATA%\QuickGrid\proxy\core` 顺序查找内核文件。

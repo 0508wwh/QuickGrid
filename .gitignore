@@ -5,6 +5,7 @@
 .kuaijie
 .quickgrid
 *.exe
-/assets/core/
+/assets/core/*
+!/assets/core/*.gz
 
 
