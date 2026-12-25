@@ -524,8 +524,15 @@ impl ProxyEngine {
 }
 
 /// 创建一个带全局超时的 HTTP 客户端（用于下载远端订阅）。
+/// `ureq` 3.x 默认尝试 `Rustls`，但本项目仅启用 `native-tls`，必须显式指定 `TlsProvider::NativeTls`，
+/// 否则访问 `https://` 订阅地址时后台线程会直接 panic。
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
     ureq::Agent::config_builder()
+        .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
         .into()
@@ -820,5 +827,39 @@ rules:
             let bytes = embedded_core_gz(name).expect("应包含内嵌内核字节");
             assert!(bytes.len() > 100 && bytes[0] == 0x1f && bytes[1] == 0x8b);
         }
+    }
+
+    #[test]
+    fn http_agent_starts_native_tls_handshake_without_panicking() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 3];
+            stream.read_exact(&mut header).unwrap();
+            // TLS 握手记录类型为 22，主版本号为 3。
+            assert_eq!(&header[..2], &[22, 3]);
+        });
+
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .new_agent();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            agent.get(format!("https://{addr}/")).call()
+        }));
+        assert!(result.is_ok(), "HTTPS 请求不应 panic");
+        assert!(result.unwrap().is_err());
+        server.join().unwrap();
     }
 }

@@ -701,11 +701,16 @@ impl ProxyPanel {
     }
 }
 
-/// 后台任务结束守卫：确保线程正常返回或异常退出时都会解除 UI 的“执行中”状态。
+/// 后台任务结束守卫：确保线程正常返回或异常退出时都会解除 UI 的“执行中”状态，并在 panic 时输出提示。
 struct DoneGuard(mpsc::Sender<ProxyEvent>);
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(ProxyEvent::Log(timestamped(
+                "后台任务发生内部异常而中断，请检查网络或反馈排查",
+            )));
+        }
         let _ = self.0.send(ProxyEvent::Done);
     }
 }
