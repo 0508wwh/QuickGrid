@@ -437,7 +437,7 @@ impl ProxyEngine {
 
     /// 检查外部控制器是否在线。
     pub fn controller_alive(&self) -> bool {
-        let agent = http_agent(1);
+        let agent = local_http_agent(1);
         agent
             .get(&format!("{CONTROLLER}/version"))
             .call()
@@ -460,7 +460,7 @@ impl ProxyEngine {
     pub fn select_node(&self, name: &str) -> Result<(), String> {
         let body = json!({ "name": name }).to_string();
         let url = format!("{CONTROLLER}/proxies/{}", encode_uri_component(GROUP_NAME));
-        http_agent(5)
+        local_http_agent(5)
             .put(&url)
             .header("Content-Type", "application/json")
             .send(&body)
@@ -471,7 +471,7 @@ impl ProxyEngine {
     /// 读取策略组当前节点名。
     pub fn current_node(&self) -> Result<String, String> {
         let url = format!("{CONTROLLER}/proxies/{}", encode_uri_component(GROUP_NAME));
-        let mut resp = http_agent(5)
+        let mut resp = local_http_agent(5)
             .get(&url)
             .call()
             .map_err(|e| format!("读取当前节点失败：{e}"))?;
@@ -495,7 +495,7 @@ impl ProxyEngine {
             encode_uri_component(name),
             encode_uri_component(TEST_URL)
         );
-        let mut resp = http_agent(8).get(&url).call().ok()?;
+        let mut resp = local_http_agent(8).get(&url).call().ok()?;
         let text = resp.body_mut().read_to_string().ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
         let ms = value.get("delay")?.as_u64()? as u32;
@@ -506,7 +506,7 @@ impl ProxyEngine {
     pub fn reload_config(&self) -> Result<(), String> {
         let body = json!({ "path": self.config_path.display().to_string() }).to_string();
         let url = format!("{CONTROLLER}/configs?force=true");
-        http_agent(10)
+        local_http_agent(10)
             .put(&url)
             .header("Content-Type", "application/json")
             .send(&body)
@@ -523,9 +523,18 @@ impl ProxyEngine {
     }
 }
 
-/// 创建一个带全局超时的 HTTP 客户端。
+/// 创建一个带全局超时的 HTTP 客户端（用于下载远端订阅）。
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build()
+        .into()
+}
+
+/// 创建直连本地控制器的 HTTP 客户端（禁用环境代理，避免本机设置 HTTP_PROXY 时阻塞 127.0.0.1）。
+fn local_http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
         .into()

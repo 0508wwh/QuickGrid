@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use eframe::egui::{
-    self, Align, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke,
+    self, Align, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2,
 };
 
 use crate::app::theme;
@@ -318,18 +318,26 @@ impl ProxyPanel {
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("订阅地址").size(12.5).color(p.text));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.subscription_draft)
-                                .password(true)
-                                .desired_width((ui.available_width() - 90.0).max(160.0))
-                                .hint_text("https://..."),
-                        );
-                        if secondary_button(ui, "保存").clicked() {
-                            self.save_subscription();
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 30.0),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("订阅地址").size(12.5).color(p.text));
+                            let input_width = (ui.available_width() - 72.0).max(160.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.subscription_draft)
+                                    .password(true)
+                                    .desired_width(input_width)
+                                    .min_size(Vec2::new(0.0, 30.0))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .margin(Margin::symmetric(10, 6))
+                                    .hint_text("https://..."),
+                            );
+                            if secondary_button(ui, "保存").clicked() {
+                                self.save_subscription();
+                            }
+                        },
+                    );
                 });
         }
 
@@ -464,11 +472,11 @@ impl ProxyPanel {
         let selected = self.selected.clone();
         let sub = self.subscription_draft.clone();
         thread::spawn(move || {
+            let _done = DoneGuard(tx.clone());
             if let Err(err) = start_core_flow(&engine, &tx, &selected, &sub) {
                 let _ = tx.send(ProxyEvent::Log(timestamped(&format!("启动失败：{err}"))));
                 let _ = tx.send(ProxyEvent::Running(false));
             }
-            let _ = tx.send(ProxyEvent::Done);
         });
     }
 
@@ -480,6 +488,7 @@ impl ProxyPanel {
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let _done = DoneGuard(tx.clone());
             let res = engine.lock().ok().map(|mut e| e.stop_core());
             match res {
                 Some(Ok(())) => {
@@ -491,7 +500,6 @@ impl ProxyPanel {
                 }
                 None => {}
             }
-            let _ = tx.send(ProxyEvent::Done);
         });
     }
 
@@ -506,6 +514,7 @@ impl ProxyPanel {
         let sub = self.subscription_draft.trim().to_string();
         let running = self.running;
         thread::spawn(move || {
+            let _done = DoneGuard(tx.clone());
             let outcome = (|| -> Result<(), String> {
                 let (names, chosen, traffic) = {
                     let e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
@@ -546,7 +555,6 @@ impl ProxyPanel {
             if let Err(err) = outcome {
                 let _ = tx.send(ProxyEvent::Log(timestamped(&format!("刷新订阅失败：{err}"))));
             }
-            let _ = tx.send(ProxyEvent::Done);
         });
     }
 
@@ -567,6 +575,7 @@ impl ProxyPanel {
         let tx = self.tx.clone();
         let name = self.selected.clone();
         thread::spawn(move || {
+            let _done = DoneGuard(tx.clone());
             let delay = engine.lock().ok().and_then(|e| e.delay(&name));
             let _ = tx.send(ProxyEvent::Delay(delay));
             let text = match delay {
@@ -574,7 +583,6 @@ impl ProxyPanel {
                 None => format!("{name}  超时"),
             };
             let _ = tx.send(ProxyEvent::Log(timestamped(&text)));
-            let _ = tx.send(ProxyEvent::Done);
         });
     }
 
@@ -590,6 +598,7 @@ impl ProxyPanel {
         let sub = self.subscription_draft.clone();
         let running = self.running;
         thread::spawn(move || {
+            let _done = DoneGuard(tx.clone());
             let outcome = (|| -> Result<(), String> {
                 if !running {
                     let (_, loaded) = start_core_flow(&engine, &tx, &selected, &sub)?;
@@ -639,7 +648,6 @@ impl ProxyPanel {
             if let Err(err) = outcome {
                 let _ = tx.send(ProxyEvent::Log(timestamped(&format!("优选失败：{err}"))));
             }
-            let _ = tx.send(ProxyEvent::Done);
         });
     }
 
@@ -680,15 +688,25 @@ impl ProxyPanel {
         if file.seek(SeekFrom::Start(self.log_offset)).is_err() {
             return;
         }
-        let mut chunk = String::new();
-        if file.read_to_string(&mut chunk).is_ok() {
-            self.log_offset += chunk.len() as u64;
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+            self.log_offset += bytes.len() as u64;
+            let chunk = String::from_utf8_lossy(&bytes);
             for line in chunk.lines() {
                 if !line.trim().is_empty() {
                     self.push_log(line.to_string());
                 }
             }
         }
+    }
+}
+
+/// 后台任务结束守卫：确保线程正常返回或异常退出时都会解除 UI 的“执行中”状态。
+struct DoneGuard(mpsc::Sender<ProxyEvent>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(ProxyEvent::Done);
     }
 }
 
@@ -701,8 +719,10 @@ fn start_core_flow(
 ) -> Result<(String, Vec<String>), String> {
     let (chosen, us_nodes, core_dir, log_path) = {
         let mut e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
+        let _ = tx.send(ProxyEvent::Log(timestamped("正在检查/解压代理内核...")));
         e.ensure_core()?;
         if !e.has_cache() {
+            let _ = tx.send(ProxyEvent::Log(timestamped("正在下载订阅节点...")));
             let _ = e.load_nodes(true, subscription)?;
         }
         let names = e.load_nodes(false, subscription)?;
@@ -713,6 +733,21 @@ fn start_core_flow(
             .collect();
         let wanted = pick_default_node(&us_nodes, preferred);
         let chosen = e.write_config(&wanted)?;
+        let traffic = e.load_traffic_text();
+        if !traffic.is_empty() {
+            let _ = tx.send(ProxyEvent::Traffic(traffic));
+        }
+        let _ = tx.send(ProxyEvent::Nodes {
+            us_nodes: us_nodes.clone(),
+            selected: chosen.clone(),
+        });
+        if crate::core::launch::is_elevated() {
+            let _ = tx.send(ProxyEvent::Log(timestamped("正在启动 mihomo 内核...")));
+        } else {
+            let _ = tx.send(ProxyEvent::Log(timestamped(
+                "正在请求管理员权限启动 mihomo 内核（请在 UAC 弹窗点“是”，若未弹出请看任务栏）...",
+            )));
+        }
         e.start_core()?;
         (
             chosen,
@@ -722,11 +757,7 @@ fn start_core_flow(
         )
     };
 
-    let _ = tx.send(ProxyEvent::Nodes {
-        us_nodes: us_nodes.clone(),
-        selected: chosen.clone(),
-    });
-
+    let _ = tx.send(ProxyEvent::Log(timestamped("正在等待控制器就绪（最长 12 秒）...")));
     let ready = engine.lock().map(|e| e.wait_ready(12)).unwrap_or(false);
     if !ready {
         return Err(format!(

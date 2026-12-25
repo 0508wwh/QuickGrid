@@ -15,7 +15,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::GetDpiForMonitor;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_HIDE, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, SW_HIDE, SW_SHOWNORMAL,
+};
 
 /// 打开路径。成功只表示系统接受了请求，不表示目标进程已经出现。
 pub fn open_path(path: &Path) -> Result<(), String> {
@@ -47,11 +49,26 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 
 /// 以管理员权限无窗口启动可执行文件。用户取消 UAC 时返回错误说明。
 pub fn run_as_hidden(path: &Path, args: &str, working_dir: &Path) -> Result<(), String> {
+    // 后台线程调用 ShellExecuteW 前初始化 STA COM，避免部分系统上 Shell 扩展或 UAC 提权卡死。
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com_guard = ComGuard(hr.is_ok());
+
+    // 传入当前前台窗口作为父句柄，防止 UAC 弹窗被置顶窗口遮挡而只闪烁在任务栏。
+    let hwnd = unsafe { GetForegroundWindow() };
+    let parent = if hwnd.0.is_null() { None } else { Some(hwnd) };
     let operation = HSTRING::from("runas");
     let file = HSTRING::from(path.as_os_str());
     let params = HSTRING::from(args);
     let dir = HSTRING::from(working_dir.as_os_str());
-    let code = unsafe { ShellExecuteW(None, &operation, &file, &params, &dir, SW_HIDE) };
+    let code = unsafe { ShellExecuteW(parent, &operation, &file, &params, &dir, SW_HIDE) };
     let raw = code.0 as isize;
     if raw <= 32 {
         if raw == 5 {
