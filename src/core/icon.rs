@@ -1,19 +1,66 @@
-//! 从 Windows Shell 提取程序、快捷方式、文件夹或文件的真实图标为 egui 纹理。
+//! 从 Windows Shell 异步提取程序、快捷方式、文件夹或文件的真实图标为 egui 纹理。
 
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use windows::core::HSTRING;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIcon, DestroyIcon, GetIconInfo, GetSystemMetrics, HICON, ICONINFO, SM_CXICON, SM_CXSMICON,
+    CreateIcon, DestroyIcon, GetIconInfo, GetSystemMetrics, SendMessageW, HICON, ICONINFO,
+    ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
 };
+
+use crate::core::config;
+
+/// 持有窗口大/小图标句柄，确保进程退出时释放 GDI 资源。
+pub struct WindowIcons {
+    big: HICON,
+    small: HICON,
+}
+
+impl WindowIcons {
+    /// 按系统图标尺寸创建窗口图标并应用到指定 HWND。
+    pub fn apply_to_hwnd(hwnd: HWND) -> Option<Self> {
+        let (big, small) = brand_window_icons()?;
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big.0 as isize)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small.0 as isize)),
+            );
+        }
+        Some(Self { big, small })
+    }
+}
+
+impl Drop for WindowIcons {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.big.is_invalid() {
+                let _ = DestroyIcon(self.big);
+            }
+            if !self.small.is_invalid() {
+                let _ = DestroyIcon(self.small);
+            }
+        }
+    }
+}
 
 /// 任务栏、Alt-Tab 和托盘共用的方案 A 晴空圆角四格图标（64×64 抗锯齿）。
 pub fn brand_icon_rgba() -> (u32, u32, Vec<u8>) {
@@ -126,7 +173,7 @@ fn blend_over(dst: [f32; 4], sr: f32, sg: f32, sb: f32, sa: f32) -> [f32; 4] {
 }
 
 /// 按系统大、小图标尺寸直接渲染窗口图标。调用方负责销毁。
-pub fn brand_window_icons() -> Option<(HICON, HICON)> {
+fn brand_window_icons() -> Option<(HICON, HICON)> {
     let big = unsafe { GetSystemMetrics(SM_CXICON) }.max(16) as u32;
     let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
     let (_, _, big_rgba) = brand_icon_rgba_sized(big);
@@ -165,25 +212,104 @@ fn rgba_to_hicon(src: &[u8], size: u32) -> Option<HICON> {
     icon.ok()
 }
 
-/// 图标纹理缓存，避免每帧重复调用 Shell API。
-#[derive(Default)]
+/// 单个路径的图标加载状态。
+enum IconEntry {
+    /// 后台线程正在提取。
+    Pending,
+    /// 提取完成，保存已上传纹理（或提取失败时为 `None`）。
+    Ready {
+        texture: Option<TextureHandle>,
+        exists: bool,
+    },
+}
+
+/// 后台提取结果。
+struct ExtractedIcon {
+    key: String,
+    exists: bool,
+    rgba: Option<(usize, usize, Vec<u8>)>,
+}
+
+/// 异步图标纹理缓存：UI 线程永不阻塞在 `SHGetFileInfoW` 或慢速磁盘上。
 pub struct IconCache {
-    /// 按路径缓存提取结果；`None` 表示提取失败，调用方回退到文字徽章。
-    entries: HashMap<PathBuf, Option<TextureHandle>>,
+    /// 按规范化路径键索引的图标与存在性缓存。
+    entries: HashMap<String, IconEntry>,
+    /// 向后台提取线程发送 `(key, path)` 请求。
+    req_tx: Sender<(String, PathBuf)>,
+    /// 接收后台提取结果。
+    res_rx: Receiver<ExtractedIcon>,
 }
 
 impl IconCache {
-    /// 获取或首次加载指定路径的图标纹理。
-    pub fn get(&mut self, ctx: &egui::Context, path: &Path) -> Option<&TextureHandle> {
-        if !self.entries.contains_key(path) {
-            let handle = extract_rgba_icon(path).map(|(w, h, rgba)| {
+    /// 创建异步图标缓存并启动后台提取线程。
+    pub fn new(ctx: egui::Context) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<(String, PathBuf)>();
+        let (res_tx, res_rx) = mpsc::channel::<ExtractedIcon>();
+        let _ = thread::Builder::new()
+            .name("icon-loader".to_string())
+            .spawn(move || {
+                while let Ok((key, path)) = req_rx.recv() {
+                    let exists = path.exists();
+                    let rgba = if exists {
+                        extract_rgba_icon(&path)
+                    } else {
+                        None
+                    };
+                    if res_tx
+                        .send(ExtractedIcon { key, exists, rgba })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        Self {
+            entries: HashMap::new(),
+            req_tx,
+            res_rx,
+        }
+    }
+
+    /// 在主线程消费后台已提取完成的图标并上传为纹理。
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(item) = self.res_rx.try_recv() {
+            // 若该条目已被淘汰（例如项目已删除），丢弃结果避免内存泄漏。
+            if !self.entries.contains_key(&item.key) {
+                continue;
+            }
+            let texture = item.rgba.map(|(w, h, rgba)| {
                 let image = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                let name = format!("icon:{}", path.display());
+                let name = format!("icon:{}", item.key);
                 ctx.load_texture(name, image, TextureOptions::LINEAR)
             });
-            self.entries.insert(path.to_path_buf(), handle);
+            self.entries.insert(
+                item.key,
+                IconEntry::Ready {
+                    texture,
+                    exists: item.exists,
+                },
+            );
         }
-        self.entries.get(path).and_then(|opt| opt.as_ref())
+    }
+
+    /// 获取指定路径的图标纹理与路径是否存在（未就绪时触发异步加载并返回 `(None, true)`）。
+    pub fn get(&mut self, path: &Path) -> (Option<&TextureHandle>, bool) {
+        let key = config::normalize_path_key(path);
+        if !self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), IconEntry::Pending);
+            let _ = self.req_tx.send((key.clone(), path.to_path_buf()));
+        }
+        match self.entries.get(&key) {
+            Some(IconEntry::Ready { texture, exists }) => (texture.as_ref(), *exists),
+            _ => (None, true),
+        }
+    }
+
+    /// 移除指定路径的缓存，释放纹理占用。
+    pub fn evict(&mut self, path: &Path) {
+        let key = config::normalize_path_key(path);
+        self.entries.remove(&key);
     }
 }
 
@@ -213,7 +339,7 @@ fn extract_rgba_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 /// 将 `HICON` 的位图数据读出为 RGBA 像素数组，并在退出前释放 GDI 资源。
-fn icon_to_rgba(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<(usize, usize, Vec<u8>)> {
+fn icon_to_rgba(hicon: HICON) -> Option<(usize, usize, Vec<u8>)> {
     let mut icon_info = ICONINFO::default();
     unsafe { GetIconInfo(hicon, &mut icon_info).ok()? };
 

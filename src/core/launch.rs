@@ -102,15 +102,41 @@ pub fn is_elevated() -> bool {
     info_ok && elevation.TokenIsElevated != 0
 }
 
-/// 当前光标所在显示器的工作区左上角，单位是逻辑点。
-pub fn cursor_monitor_origin() -> Option<(f32, f32)> {
+/// 打开路径所在文件夹；若目标是文件则在资源管理器中选中它。
+pub fn open_parent_dir(path: &Path) -> Result<(), String> {
+    if path.is_file() {
+        let explorer = HSTRING::from("explorer.exe");
+        let args = HSTRING::from(format!("/select,\"{}\"", path.display()));
+        let code = unsafe { ShellExecuteW(None, None, &explorer, &args, None, SW_SHOWNORMAL) };
+        let raw = code.0 as isize;
+        if raw > 32 {
+            return Ok(());
+        }
+    }
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .ok_or_else(|| format!("无法确定父目录：{}", path.display()))?
+    };
+    open_path(dir)
+}
+
+/// 当前光标所在显示器的居中弹出坐标，单位是逻辑点。
+pub fn cursor_monitor_center_pos(window_size: (f32, f32)) -> Option<(f32, f32)> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point).ok()? };
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     let rect = monitor_rect(monitor)?;
     let dpi = monitor_dpi(monitor).unwrap_or(96);
     let scale = dpi as f32 / 96.0;
-    Some((rect.left as f32 / scale, rect.top as f32 / scale))
+    let left = rect.left as f32 / scale;
+    let top = rect.top as f32 / scale;
+    let work_w = (rect.right - rect.left) as f32 / scale;
+    let work_h = (rect.bottom - rect.top) as f32 / scale;
+    let x = left + ((work_w - window_size.0) * 0.5).max(16.0);
+    let y = top + ((work_h - window_size.1) * 0.5).max(16.0);
+    Some((x, y))
 }
 
 /// 读取显示器工作区。失败时返回空。

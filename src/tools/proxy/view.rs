@@ -1,11 +1,13 @@
 //! Gemini / Antigravity 代理工具界面：复用主窗口主题，后台线程异步执行网络与内核操作。
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Vec2,
@@ -13,10 +15,13 @@ use eframe::egui::{
 
 use crate::app::theme;
 use crate::app::widgets::{
-    colored_button, footer_bar, primary_button, secondary_button, status_dot,
+    category_chip, colored_button, footer_bar, primary_button, secondary_button, status_dot,
 };
 
 use super::engine::{self, ProxyEngine, ProxySettings};
+
+/// 并发测速的最大工作线程数。
+const MAX_CONCURRENT_TESTS: usize = 6;
 
 /// 后台任务回传给界面的消息。
 enum ProxyEvent {
@@ -24,8 +29,8 @@ enum ProxyEvent {
     Log(String),
     /// 更新运行状态。
     Running(bool),
-    /// 更新美国节点列表及选中项。
-    Nodes { us_nodes: Vec<String>, selected: String },
+    /// 更新全部节点列表、当前筛选结果及选中项。
+    Nodes { all_nodes: Vec<String>, selected: String },
     /// 更新流量显示。
     Traffic(String),
     /// 更新当前节点延迟。
@@ -38,6 +43,8 @@ enum ProxyEvent {
 
 /// 代理工具页面状态。
 pub struct ProxyPanel {
+    /// 用于后台线程主动唤醒 UI 重绘。
+    ctx: egui::Context,
     /// 共享代理引擎句柄（仅后台线程加锁，UI 线程永不阻塞等待）。
     engine: Arc<Mutex<ProxyEngine>>,
     /// 缓存的数据目录路径，避免 UI 线程加锁读取。
@@ -50,19 +57,29 @@ pub struct ProxyPanel {
     rx: Receiver<ProxyEvent>,
     /// 后台消息发送端（供启动新线程克隆）。
     tx: mpsc::Sender<ProxyEvent>,
+    /// 当前生效的代理配置快照。
+    settings: ProxySettings,
     /// 当前是否已检测到 TUN 控制器运行中。
     running: bool,
     /// 当前是否有后台任务执行中。
     busy: bool,
     /// 首次进入页面时自动检查运行状态。
     checked_once: bool,
-    /// 可选美国节点列表。
-    us_nodes: Vec<String>,
-    /// 当前选中的美国节点。
+    /// 订阅中全部节点列表。
+    all_nodes: Vec<String>,
+    /// 当前过滤后展示的节点列表。
+    visible_nodes: Vec<String>,
+    /// 当前选中的节点。
     selected: String,
     /// 订阅地址编辑草稿。
     subscription_draft: String,
-    /// 是否展开订阅地址配置区。
+    /// 混合端口草稿。
+    mixed_port_draft: String,
+    /// 控制端口草稿。
+    controller_port_draft: String,
+    /// 自定义追加代理进程草稿（逗号分隔）。
+    extra_processes_draft: String,
+    /// 是否展开订阅与高级设置区。
     show_subscription: bool,
     /// 流量信息文案。
     traffic: String,
@@ -72,26 +89,27 @@ pub struct ProxyPanel {
     logs: Vec<String>,
     /// 已读取的内核日志字节偏移。
     log_offset: u64,
+    /// 上次读取内核日志的时间，避免每帧重复读盘。
+    last_log_read: Instant,
 }
 
 impl ProxyPanel {
     /// 初始化代理面板并读取本地缓存节点与配置。
-    pub fn new() -> Self {
+    pub fn new(ctx: egui::Context) -> Self {
         let engine = ProxyEngine::new();
         let settings = engine.load_settings();
         let traffic = engine.load_traffic_text();
-        let mut us_nodes = Vec::new();
+        let mut all_nodes = Vec::new();
         let mut logs = Vec::new();
         if engine.has_cache() {
             match engine.load_nodes(false, &settings.subscription) {
                 Ok(names) => {
-                    us_nodes = names
-                        .into_iter()
-                        .filter(|n| engine::is_united_states(n))
-                        .collect();
+                    all_nodes = names;
+                    let visible_count = filter_nodes(&all_nodes, settings.us_only).len();
+                    let label = if settings.us_only { "美国节点" } else { "全部节点" };
                     logs.push(timestamped(&format!(
-                        "已载入本地缓存美国节点 {} 个。",
-                        us_nodes.len()
+                        "已载入本地缓存：{label} {visible_count} 个（总计 {} 个）。",
+                        all_nodes.len()
                     )));
                 }
                 Err(err) => logs.push(timestamped(&format!("读取订阅缓存失败：{err}"))),
@@ -100,7 +118,8 @@ impl ProxyPanel {
             logs.push(timestamped("还没有订阅缓存，请先填写订阅地址并点“刷新订阅”。"));
         }
 
-        let selected = pick_default_node(&us_nodes, &settings.node);
+        let visible_nodes = filter_nodes(&all_nodes, settings.us_only);
+        let selected = pick_default_node(&visible_nodes, &settings.node);
         let data_dir = engine.data_dir().to_path_buf();
         let core_dir = engine.core_dir().to_path_buf();
         let log_path = engine.log_path().to_path_buf();
@@ -108,19 +127,29 @@ impl ProxyPanel {
             .map(|m| m.len())
             .unwrap_or(0);
         let (tx, rx) = mpsc::channel();
+        let subscription_draft = settings.subscription.clone();
+        let mixed_port_draft = settings.mixed_port.to_string();
+        let controller_port_draft = settings.controller_port.to_string();
+        let extra_processes_draft = settings.extra_processes.join(", ");
         Self {
+            ctx,
             engine: Arc::new(Mutex::new(engine)),
             data_dir,
             core_dir,
             log_path,
             rx,
             tx,
+            settings,
             running: false,
             busy: false,
             checked_once: false,
-            us_nodes,
+            all_nodes,
+            visible_nodes,
             selected,
-            subscription_draft: settings.subscription,
+            subscription_draft,
+            mixed_port_draft,
+            controller_port_draft,
+            extra_processes_draft,
             show_subscription: false,
             traffic: if traffic.is_empty() {
                 "流量暂无记录".to_string()
@@ -130,6 +159,7 @@ impl ProxyPanel {
             delay_text: "-".to_string(),
             logs,
             log_offset,
+            last_log_read: Instant::now(),
         }
     }
 
@@ -146,15 +176,16 @@ impl ProxyPanel {
         }
     }
 
-    /// 每帧消费后台事件并增量读取内核日志。
-    pub fn poll(&mut self) {
+    /// 消费后台事件；仅在页面可见或代理运行时按节流间隔增量读取内核日志。
+    pub fn poll(&mut self, active: bool) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 ProxyEvent::Log(line) => self.push_log(line),
                 ProxyEvent::Running(running) => self.running = running,
-                ProxyEvent::Nodes { us_nodes, selected } => {
-                    self.us_nodes = us_nodes;
-                    self.selected = selected;
+                ProxyEvent::Nodes { all_nodes, selected } => {
+                    self.all_nodes = all_nodes;
+                    self.visible_nodes = filter_nodes(&self.all_nodes, self.settings.us_only);
+                    self.selected = pick_default_node(&self.visible_nodes, &selected);
                 }
                 ProxyEvent::Traffic(text) => self.traffic = text,
                 ProxyEvent::Delay(ms) => {
@@ -167,14 +198,17 @@ impl ProxyPanel {
                 ProxyEvent::Done => self.busy = false,
             }
         }
-        self.append_core_log();
+        if (active || self.running) && self.last_log_read.elapsed() >= Duration::from_millis(250) {
+            self.last_log_read = Instant::now();
+            self.append_core_log();
+        }
     }
 
     /// 退出主程序时停止本目录拉起的 mihomo 内核。
     pub fn shutdown(&mut self) {
         if let Ok(mut engine) = self.engine.lock() {
             if self.running {
-                let _ = engine.stop_core();
+                let _ = engine.stop_core(&self.settings);
             }
         }
         self.running = false;
@@ -197,9 +231,9 @@ impl ProxyPanel {
             );
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let sub_label = if self.show_subscription {
-                    "收起订阅设置"
+                    "收起设置"
                 } else {
-                    "订阅设置"
+                    "订阅与高级设置"
                 };
                 if secondary_button(ui, sub_label).clicked() {
                     self.show_subscription = !self.show_subscription;
@@ -259,12 +293,21 @@ impl ProxyPanel {
                 ui.separator();
                 ui.add_space(10.0);
 
-                // 节点选择与测速/优选/刷新操作行
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("美国节点").size(12.5).color(p.muted));
+                // 节点选择与筛选模式行
+                ui.horizontal_wrapped(|ui| {
+                    let node_label = if self.settings.us_only {
+                        "美国节点"
+                    } else {
+                        "代理节点"
+                    };
+                    ui.label(RichText::new(node_label).size(12.5).color(p.muted));
                     let prev = self.selected.clone();
                     let display = if self.selected.is_empty() {
-                        "暂无可用美国节点"
+                        if self.settings.us_only {
+                            "暂无匹配美国节点"
+                        } else {
+                            "暂无可用节点"
+                        }
                     } else {
                         self.selected.as_str()
                     };
@@ -272,7 +315,7 @@ impl ProxyPanel {
                         .width(230.0)
                         .selected_text(display)
                         .show_ui(ui, |ui| {
-                            for name in &self.us_nodes {
+                            for name in &self.visible_nodes {
                                 ui.selectable_value(&mut self.selected, name.clone(), name);
                             }
                         });
@@ -285,6 +328,17 @@ impl ProxyPanel {
                             .size(12.0)
                             .color(p.muted),
                     );
+                    ui.add_space(8.0);
+                    if category_chip(ui, "仅美国", self.settings.us_only).clicked()
+                        && !self.settings.us_only
+                    {
+                        self.set_us_only(true);
+                    }
+                    if category_chip(ui, "全部节点", !self.settings.us_only).clicked()
+                        && self.settings.us_only
+                    {
+                        self.set_us_only(false);
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -308,7 +362,7 @@ impl ProxyPanel {
                 });
             });
 
-        // 可选展开：订阅地址设置
+        // 可选展开：订阅与高级设置（端口、额外代理进程）
         if self.show_subscription {
             ui.add_space(8.0);
             Frame::new()
@@ -318,32 +372,57 @@ impl ProxyPanel {
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 30.0),
-                        egui::Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(RichText::new("订阅地址").size(12.5).color(p.text));
-                            let input_width = (ui.available_width() - 72.0).max(160.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.subscription_draft)
-                                    .password(true)
-                                    .desired_width(input_width)
-                                    .min_size(Vec2::new(0.0, 30.0))
-                                    .align(egui::Align2::LEFT_CENTER)
-                                    .margin(Margin::symmetric(10, 6))
-                                    .hint_text("https://..."),
-                            );
-                            if secondary_button(ui, "保存").clicked() {
-                                self.save_subscription();
-                            }
-                        },
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("订阅地址").size(12.5).color(p.text));
+                        let input_width = (ui.available_width() - 80.0).max(160.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.subscription_draft)
+                                .password(true)
+                                .desired_width(input_width)
+                                .min_size(Vec2::new(0.0, 28.0))
+                                .margin(Margin::symmetric(10, 5))
+                                .hint_text("https://..."),
+                        );
+                        if primary_button(ui, "保存").clicked() {
+                            self.save_advanced_settings();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("混合端口").size(12.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.mixed_port_draft)
+                                .desired_width(68.0)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("控制端口").size(12.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.controller_port_draft)
+                                .desired_width(68.0)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("追加进程").size(12.0).color(p.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.extra_processes_draft)
+                                .hint_text("逗号分隔，如 codex.exe")
+                                .desired_width(210.0)
+                                .margin(Margin::symmetric(8, 4)),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("本地控制器已启用随机鉴权密钥保护；修改端口或追加进程后重启 TUN 生效。")
+                            .size(11.0)
+                            .color(p.muted),
                     );
                 });
         }
 
         ui.add_space(10.0);
 
-        // 实时日志面板（预留 Frame 内边距与底部状态栏空间，防止底栏被裁切）
+        // 实时日志面板
         let log_area_height = (ui.available_height() - 56.0).max(80.0);
         Frame::new()
             .fill(p.log_bg)
@@ -385,77 +464,114 @@ impl ProxyPanel {
                     });
             });
 
-        let data_hint = format!("数据目录 {}", self.data_dir.display());
+        let data_hint = format!(
+            "控制端口 127.0.0.1:{} · 数据目录 {}",
+            self.settings.controller_port,
+            self.data_dir.display()
+        );
         footer_bar(
             ui,
-            "仅代理 Antigravity / Herdr，其余直连",
+            "仅代理 Antigravity / Herdr 与自定义进程，其余直连",
             &data_hint,
             self.running,
         );
     }
 
-    /// 保存订阅地址到本地设置文件。
-    fn save_subscription(&mut self) {
-        let sub = self.subscription_draft.trim().to_string();
-        let node = self.selected.clone();
-        let result = self.engine.lock().ok().map(|engine| {
-            let mut settings = engine.load_settings();
-            settings.subscription = sub;
-            settings.node = node;
-            engine.save_settings(&settings)
-        });
+    /// 切换仅美国/全部节点筛选并持久化。
+    fn set_us_only(&mut self, us_only: bool) {
+        self.settings.us_only = us_only;
+        self.visible_nodes = filter_nodes(&self.all_nodes, us_only);
+        self.selected = pick_default_node(&self.visible_nodes, &self.selected);
+        self.settings.node = self.selected.clone();
+        if let Ok(engine) = self.engine.lock() {
+            let _ = engine.save_settings(&self.settings);
+        }
+        let mode_label = if us_only { "仅美国节点" } else { "全部节点" };
+        self.push_log(timestamped(&format!(
+            "已切换为{mode_label}，当前可选 {} 个",
+            self.visible_nodes.len()
+        )));
+    }
+
+    /// 保存订阅地址、端口与自定义代理进程到本地设置文件。
+    fn save_advanced_settings(&mut self) {
+        let Ok(mixed_port) = self.mixed_port_draft.trim().parse::<u16>() else {
+            self.push_log(timestamped("混合端口格式无效，请输入 1~65535 的整数"));
+            return;
+        };
+        let Ok(controller_port) = self.controller_port_draft.trim().parse::<u16>() else {
+            self.push_log(timestamped("控制端口格式无效，请输入 1~65535 的整数"));
+            return;
+        };
+        if mixed_port == 0 || controller_port == 0 || mixed_port == controller_port {
+            self.push_log(timestamped("混合端口与控制端口必须大于 0 且互不相同"));
+            return;
+        }
+        self.settings.subscription = self.subscription_draft.trim().to_string();
+        self.settings.mixed_port = mixed_port;
+        self.settings.controller_port = controller_port;
+        self.settings.node = self.selected.clone();
+        self.settings.extra_processes = self
+            .extra_processes_draft
+            .split([',', '，', ';', '；'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let result = self
+            .engine
+            .lock()
+            .ok()
+            .map(|engine| engine.save_settings(&self.settings));
         match result {
-            Some(Ok(())) => self.push_log(timestamped("订阅地址已保存到 settings.json")),
-            Some(Err(err)) => self.push_log(timestamped(&format!("保存订阅地址失败：{err}"))),
-            None => self.push_log(timestamped("保存订阅地址失败：引擎锁不可用")),
+            Some(Ok(())) => self.push_log(timestamped("代理设置已保存到 settings.json")),
+            Some(Err(err)) => self.push_log(timestamped(&format!("保存代理设置失败：{err}"))),
+            None => self.push_log(timestamped("保存代理设置失败：引擎锁不可用")),
         }
     }
 
     /// 用户手动切换下拉框节点时立即通知内核。
     fn on_node_changed(&mut self, name: String) {
+        self.settings.node = name.clone();
         if let Ok(engine) = self.engine.lock() {
-            let mut settings = engine.load_settings();
-            settings.node = name.clone();
-            let _ = engine.save_settings(&settings);
+            let _ = engine.save_settings(&self.settings);
         }
         if !self.running {
             return;
         }
-        let engine = Arc::clone(&self.engine);
+        let client = self.settings.controller_client();
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let result = engine.lock().ok().map(|e| e.select_node(&name));
-            match result {
-                Some(Ok(())) => {
-                    let _ = tx.send(ProxyEvent::Log(timestamped(&format!("已切换到 {name}"))));
-                }
-                Some(Err(err)) => {
-                    let _ = tx.send(ProxyEvent::Log(timestamped(&format!("切换节点失败：{err}"))));
-                }
-                None => {}
+            match client.select_node(&name) {
+                Ok(()) => send_event(&tx, &ctx, ProxyEvent::Log(timestamped(&format!("已切换到 {name}")))),
+                Err(err) => send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!("切换节点失败：{err}"))),
+                ),
             }
         });
     }
 
     /// 首次进入页面时探测控制器是否已经在运行。
     fn spawn_status_probe(&mut self) {
-        let engine = Arc::clone(&self.engine);
+        let client = self.settings.controller_client();
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let alive = engine
-                .lock()
-                .map(|e| e.controller_alive())
-                .unwrap_or(false);
-            let _ = tx.send(ProxyEvent::Running(alive));
+            let alive = client.alive();
+            send_event(&tx, &ctx, ProxyEvent::Running(alive));
             if alive {
-                if let Ok(e) = engine.lock() {
-                    if let Ok(now) = e.current_node() {
-                        if !now.is_empty() {
-                            let _ = tx.send(ProxyEvent::Selected(now.clone()));
-                            let _ = tx.send(ProxyEvent::Log(timestamped(&format!(
+                if let Ok(now) = client.current_node() {
+                    if !now.is_empty() {
+                        send_event(&tx, &ctx, ProxyEvent::Selected(now.clone()));
+                        send_event(
+                            &tx,
+                            &ctx,
+                            ProxyEvent::Log(timestamped(&format!(
                                 "检测到 TUN 已在运行，当前节点：{now}"
-                            ))));
-                        }
+                            ))),
+                        );
                     }
                 }
             }
@@ -469,13 +585,19 @@ impl ProxyPanel {
         }
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         let selected = self.selected.clone();
-        let sub = self.subscription_draft.clone();
+        let mut settings = self.settings.clone();
+        settings.subscription = self.subscription_draft.trim().to_string();
         thread::spawn(move || {
-            let _done = DoneGuard(tx.clone());
-            if let Err(err) = start_core_flow(&engine, &tx, &selected, &sub) {
-                let _ = tx.send(ProxyEvent::Log(timestamped(&format!("启动失败：{err}"))));
-                let _ = tx.send(ProxyEvent::Running(false));
+            let _done = DoneGuard::new(tx.clone(), ctx.clone());
+            if let Err(err) = start_core_flow(&engine, &tx, &ctx, &selected, &settings) {
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!("启动失败：{err}"))),
+                );
+                send_event(&tx, &ctx, ProxyEvent::Running(false));
             }
         });
     }
@@ -487,16 +609,22 @@ impl ProxyPanel {
         }
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let settings = self.settings.clone();
         thread::spawn(move || {
-            let _done = DoneGuard(tx.clone());
-            let res = engine.lock().ok().map(|mut e| e.stop_core());
+            let _done = DoneGuard::new(tx.clone(), ctx.clone());
+            let res = engine.lock().ok().map(|mut e| e.stop_core(&settings));
             match res {
                 Some(Ok(())) => {
-                    let _ = tx.send(ProxyEvent::Running(false));
-                    let _ = tx.send(ProxyEvent::Log(timestamped("TUN 已停止")));
+                    send_event(&tx, &ctx, ProxyEvent::Running(false));
+                    send_event(&tx, &ctx, ProxyEvent::Log(timestamped("TUN 已停止")));
                 }
                 Some(Err(err)) => {
-                    let _ = tx.send(ProxyEvent::Log(timestamped(&format!("停止失败：{err}"))));
+                    send_event(
+                        &tx,
+                        &ctx,
+                        ProxyEvent::Log(timestamped(&format!("停止失败：{err}"))),
+                    );
                 }
                 None => {}
             }
@@ -510,50 +638,64 @@ impl ProxyPanel {
         }
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         let selected = self.selected.clone();
-        let sub = self.subscription_draft.trim().to_string();
+        let mut settings = self.settings.clone();
+        settings.subscription = self.subscription_draft.trim().to_string();
         let running = self.running;
         thread::spawn(move || {
-            let _done = DoneGuard(tx.clone());
+            let _done = DoneGuard::new(tx.clone(), ctx.clone());
             let outcome = (|| -> Result<(), String> {
-                let (names, chosen, traffic) = {
+                let (all_nodes, chosen, traffic) = {
                     let e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
-                    let names = e.load_nodes(true, &sub)?;
-                    let us: Vec<String> = names
-                        .iter()
-                        .filter(|n| engine::is_united_states(n))
-                        .cloned()
-                        .collect();
-                    let chosen = pick_default_node(&us, &selected);
+                    let names = e.load_nodes(true, &settings.subscription)?;
+                    let filtered = filter_nodes(&names, settings.us_only);
+                    let chosen = pick_default_node(&filtered, &selected);
                     if running {
-                        e.write_config(&chosen)?;
-                        e.reload_config()?;
-                        e.select_node(&chosen)?;
+                        e.write_config(&chosen, &settings)?;
+                        let client = settings.controller_client();
+                        client.reload_config(e.config_path())?;
+                        client.select_node(&chosen)?;
                     }
-                    let mut settings = e.load_settings();
-                    settings.subscription = sub.clone();
                     settings.node = chosen.clone();
                     let _ = e.save_settings(&settings);
                     let traffic = e.load_traffic_text();
-                    (us, chosen, traffic)
+                    (names, chosen, traffic)
                 };
-                let count = names.len();
-                let _ = tx.send(ProxyEvent::Nodes {
-                    us_nodes: names,
-                    selected: chosen,
-                });
-                let _ = tx.send(ProxyEvent::Traffic(if traffic.is_empty() {
-                    "订阅已更新，无流量头".to_string()
-                } else {
-                    traffic
-                }));
-                let _ = tx.send(ProxyEvent::Log(timestamped(&format!(
-                    "订阅已更新，美国节点 {count} 个"
-                ))));
+                let visible_count = filter_nodes(&all_nodes, settings.us_only).len();
+                let total_count = all_nodes.len();
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Nodes {
+                        all_nodes,
+                        selected: chosen,
+                    },
+                );
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Traffic(if traffic.is_empty() {
+                        "订阅已更新，无流量头".to_string()
+                    } else {
+                        traffic
+                    }),
+                );
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!(
+                        "订阅已更新，当前筛选可选 {visible_count} 个（总计 {total_count} 个）"
+                    ))),
+                );
                 Ok(())
             })();
             if let Err(err) = outcome {
-                let _ = tx.send(ProxyEvent::Log(timestamped(&format!("刷新订阅失败：{err}"))));
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!("刷新订阅失败：{err}"))),
+                );
             }
         });
     }
@@ -561,7 +703,7 @@ impl ProxyPanel {
     /// 后台测速当前选中节点。
     fn spawn_test_current(&mut self) {
         if self.selected.is_empty() {
-            self.push_log(timestamped("还没有美国节点"));
+            self.push_log(timestamped("还没有可用节点"));
             return;
         }
         if !self.running {
@@ -571,82 +713,134 @@ impl ProxyPanel {
         if !self.try_begin() {
             return;
         }
-        let engine = Arc::clone(&self.engine);
+        let client = self.settings.controller_client();
         let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
         let name = self.selected.clone();
         thread::spawn(move || {
-            let _done = DoneGuard(tx.clone());
-            let delay = engine.lock().ok().and_then(|e| e.delay(&name));
-            let _ = tx.send(ProxyEvent::Delay(delay));
+            let _done = DoneGuard::new(tx.clone(), ctx.clone());
+            let delay = client.delay(&name);
+            send_event(&tx, &ctx, ProxyEvent::Delay(delay));
             let text = match delay {
                 Some(ms) => format!("{name}  {ms} ms"),
                 None => format!("{name}  超时"),
             };
-            let _ = tx.send(ProxyEvent::Log(timestamped(&text)));
+            send_event(&tx, &ctx, ProxyEvent::Log(timestamped(&text)));
         });
     }
 
-    /// 后台优选最快稳定美国节点（未启动时自动先启动 TUN）。
+    /// 后台有限并发优选最快稳定节点（未启动时自动先启动 TUN）。
     fn spawn_pick_fastest(&mut self) {
         if !self.try_begin() {
             return;
         }
         let engine = Arc::clone(&self.engine);
         let tx = self.tx.clone();
-        let mut nodes = self.us_nodes.clone();
+        let ctx = self.ctx.clone();
+        let mut nodes = self.visible_nodes.clone();
         let selected = self.selected.clone();
-        let sub = self.subscription_draft.clone();
+        let mut settings = self.settings.clone();
+        settings.subscription = self.subscription_draft.trim().to_string();
         let running = self.running;
         thread::spawn(move || {
-            let _done = DoneGuard(tx.clone());
+            let _done = DoneGuard::new(tx.clone(), ctx.clone());
             let outcome = (|| -> Result<(), String> {
                 if !running {
-                    let (_, loaded) = start_core_flow(&engine, &tx, &selected, &sub)?;
-                    nodes = loaded;
+                    let (_, loaded) =
+                        start_core_flow(&engine, &tx, &ctx, &selected, &settings)?;
+                    nodes = filter_nodes(&loaded, settings.us_only);
                 }
                 if nodes.is_empty() {
-                    return Err("订阅里没有美国节点".to_string());
+                    return Err("当前筛选下没有可测速节点".to_string());
                 }
-                let mut best: Option<(String, u32)> = None;
-                for name in &nodes {
-                    let delay = engine.lock().ok().and_then(|e| e.delay(name));
-                    match delay {
-                        None => {
-                            let _ = tx.send(ProxyEvent::Log(timestamped(&format!("{name}  超时"))));
-                        }
-                        Some(ms) if !engine::is_stable(Some(ms)) => {
-                            let _ = tx.send(ProxyEvent::Log(timestamped(&format!(
-                                "{name}  {ms} ms（过低，跳过）"
-                            ))));
-                        }
-                        Some(ms) => {
-                            let _ = tx.send(ProxyEvent::Log(timestamped(&format!("{name}  {ms} ms"))));
-                            if best.as_ref().is_none_or(|(_, best_ms)| ms < *best_ms) {
-                                best = Some((name.clone(), ms));
+                let worker_count = nodes.len().min(MAX_CONCURRENT_TESTS);
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!(
+                        "开始并发测速 {} 个节点（并发度 {worker_count}）...",
+                        nodes.len()
+                    ))),
+                );
+
+                let queue = Arc::new(Mutex::new(VecDeque::from(nodes)));
+                let best: Arc<Mutex<Option<(String, u32)>>> = Arc::new(Mutex::new(None));
+                let client = settings.controller_client();
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let queue = Arc::clone(&queue);
+                    let best = Arc::clone(&best);
+                    let client = client.clone();
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    handles.push(thread::spawn(move || {
+                        loop {
+                            let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                            let Some(name) = next else {
+                                break;
+                            };
+                            match client.delay(&name) {
+                                None => send_event(
+                                    &tx,
+                                    &ctx,
+                                    ProxyEvent::Log(timestamped(&format!("{name}  超时"))),
+                                ),
+                                Some(ms) if !engine::is_stable(Some(ms)) => send_event(
+                                    &tx,
+                                    &ctx,
+                                    ProxyEvent::Log(timestamped(&format!(
+                                        "{name}  {ms} ms（过低，跳过）"
+                                    ))),
+                                ),
+                                Some(ms) => {
+                                    send_event(
+                                        &tx,
+                                        &ctx,
+                                        ProxyEvent::Log(timestamped(&format!("{name}  {ms} ms"))),
+                                    );
+                                    if let Ok(mut guard) = best.lock() {
+                                        if guard.as_ref().is_none_or(|(_, best_ms)| ms < *best_ms) {
+                                            *guard = Some((name, ms));
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                    }));
                 }
-                let Some((best_name, best_ms)) = best else {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+
+                let winner = best.lock().ok().and_then(|g| g.clone());
+                let Some((best_name, best_ms)) = winner else {
                     return Err(format!(
-                        "没有稳定的美国节点（超时或低于 {} ms）",
+                        "没有稳定可用节点（超时或低于 {} ms）",
                         engine::MIN_STABLE_MS
                     ));
                 };
-                let e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
-                e.select_node(&best_name)?;
-                let mut settings = e.load_settings();
-                settings.node = best_name.clone();
-                let _ = e.save_settings(&settings);
-                let _ = tx.send(ProxyEvent::Selected(best_name.clone()));
-                let _ = tx.send(ProxyEvent::Delay(Some(best_ms)));
-                let _ = tx.send(ProxyEvent::Log(timestamped(&format!(
-                    "稳定最快是 {best_name}（{best_ms} ms）"
-                ))));
+                client.select_node(&best_name)?;
+                if let Ok(e) = engine.lock() {
+                    settings.node = best_name.clone();
+                    let _ = e.save_settings(&settings);
+                }
+                send_event(&tx, &ctx, ProxyEvent::Selected(best_name.clone()));
+                send_event(&tx, &ctx, ProxyEvent::Delay(Some(best_ms)));
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!(
+                        "稳定最快是 {best_name}（{best_ms} ms）"
+                    ))),
+                );
                 Ok(())
             })();
             if let Err(err) = outcome {
-                let _ = tx.send(ProxyEvent::Log(timestamped(&format!("优选失败：{err}"))));
+                send_event(
+                    &tx,
+                    &ctx,
+                    ProxyEvent::Log(timestamped(&format!("优选失败：{err}"))),
+                );
             }
         });
     }
@@ -701,17 +895,36 @@ impl ProxyPanel {
     }
 }
 
+/// 发送后台事件并主动唤醒 UI 重绘。
+fn send_event(tx: &mpsc::Sender<ProxyEvent>, ctx: &egui::Context, event: ProxyEvent) {
+    let _ = tx.send(event);
+    ctx.request_repaint();
+}
+
 /// 后台任务结束守卫：确保线程正常返回或异常退出时都会解除 UI 的“执行中”状态，并在 panic 时输出提示。
-struct DoneGuard(mpsc::Sender<ProxyEvent>);
+struct DoneGuard {
+    tx: mpsc::Sender<ProxyEvent>,
+    ctx: egui::Context,
+}
+
+impl DoneGuard {
+    fn new(tx: mpsc::Sender<ProxyEvent>, ctx: egui::Context) -> Self {
+        Self { tx, ctx }
+    }
+}
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = self.0.send(ProxyEvent::Log(timestamped(
-                "后台任务发生内部异常而中断，请检查网络或反馈排查",
-            )));
+            send_event(
+                &self.tx,
+                &self.ctx,
+                ProxyEvent::Log(timestamped(
+                    "后台任务发生内部异常而中断，请检查网络或反馈排查",
+                )),
+            );
         }
-        let _ = self.0.send(ProxyEvent::Done);
+        send_event(&self.tx, &self.ctx, ProxyEvent::Done);
     }
 }
 
@@ -719,51 +932,61 @@ impl Drop for DoneGuard {
 fn start_core_flow(
     engine: &Arc<Mutex<ProxyEngine>>,
     tx: &mpsc::Sender<ProxyEvent>,
+    ctx: &egui::Context,
     preferred: &str,
-    subscription: &str,
+    settings: &ProxySettings,
 ) -> Result<(String, Vec<String>), String> {
-    let (chosen, us_nodes, core_dir, log_path) = {
+    let (chosen, all_nodes, core_dir, log_path) = {
         let mut e = engine.lock().map_err(|_| "引擎锁不可用".to_string())?;
-        let _ = tx.send(ProxyEvent::Log(timestamped("正在检查/解压代理内核...")));
+        send_event(tx, ctx, ProxyEvent::Log(timestamped("正在检查/更新代理内核...")));
         e.ensure_core()?;
         if !e.has_cache() {
-            let _ = tx.send(ProxyEvent::Log(timestamped("正在下载订阅节点...")));
-            let _ = e.load_nodes(true, subscription)?;
+            send_event(tx, ctx, ProxyEvent::Log(timestamped("正在下载订阅节点...")));
+            let _ = e.load_nodes(true, &settings.subscription)?;
         }
-        let names = e.load_nodes(false, subscription)?;
-        let us_nodes: Vec<String> = names
-            .iter()
-            .filter(|n| engine::is_united_states(n))
-            .cloned()
-            .collect();
-        let wanted = pick_default_node(&us_nodes, preferred);
-        let chosen = e.write_config(&wanted)?;
+        let all_nodes = e.load_nodes(false, &settings.subscription)?;
+        let filtered = filter_nodes(&all_nodes, settings.us_only);
+        let wanted = pick_default_node(&filtered, preferred);
+        let chosen = e.write_config(&wanted, settings)?;
         let traffic = e.load_traffic_text();
         if !traffic.is_empty() {
-            let _ = tx.send(ProxyEvent::Traffic(traffic));
+            send_event(tx, ctx, ProxyEvent::Traffic(traffic));
         }
-        let _ = tx.send(ProxyEvent::Nodes {
-            us_nodes: us_nodes.clone(),
-            selected: chosen.clone(),
-        });
+        send_event(
+            tx,
+            ctx,
+            ProxyEvent::Nodes {
+                all_nodes: all_nodes.clone(),
+                selected: chosen.clone(),
+            },
+        );
         if crate::core::launch::is_elevated() {
-            let _ = tx.send(ProxyEvent::Log(timestamped("正在启动 mihomo 内核...")));
+            send_event(tx, ctx, ProxyEvent::Log(timestamped("正在启动 mihomo 内核...")));
         } else {
-            let _ = tx.send(ProxyEvent::Log(timestamped(
-                "正在请求管理员权限启动 mihomo 内核（请在 UAC 弹窗点“是”，若未弹出请看任务栏）...",
-            )));
+            send_event(
+                tx,
+                ctx,
+                ProxyEvent::Log(timestamped(
+                    "正在请求管理员权限启动 mihomo 内核（请在 UAC 弹窗点“是”，若未弹出请看任务栏）...",
+                )),
+            );
         }
-        e.start_core()?;
+        e.start_core(settings)?;
         (
             chosen,
-            us_nodes,
+            all_nodes,
             e.core_dir().to_path_buf(),
             e.log_path().to_path_buf(),
         )
     };
 
-    let _ = tx.send(ProxyEvent::Log(timestamped("正在等待控制器就绪（最长 12 秒）...")));
-    let ready = engine.lock().map(|e| e.wait_ready(12)).unwrap_or(false);
+    send_event(
+        tx,
+        ctx,
+        ProxyEvent::Log(timestamped("正在等待控制器就绪（最长 12 秒）...")),
+    );
+    let client = settings.controller_client();
+    let ready = client.wait_ready(12);
     if !ready {
         return Err(format!(
             "控制器没有在 12 秒内就绪，请检查内核目录（{}）与日志（{}）",
@@ -771,36 +994,56 @@ fn start_core_flow(
             log_path.display()
         ));
     }
+    client.select_node(&chosen)?;
     if let Ok(e) = engine.lock() {
-        e.select_node(&chosen)?;
-        let mut settings: ProxySettings = e.load_settings();
-        settings.node = chosen.clone();
-        if !subscription.trim().is_empty() {
-            settings.subscription = subscription.trim().to_string();
-        }
-        let _ = e.save_settings(&settings);
+        let mut updated = settings.clone();
+        updated.node = chosen.clone();
+        let _ = e.save_settings(&updated);
     }
-    let _ = tx.send(ProxyEvent::Running(true));
-    let _ = tx.send(ProxyEvent::Log(timestamped(&format!(
-        "TUN 已启动，当前节点：{chosen}"
-    ))));
-    let _ = tx.send(ProxyEvent::Log(timestamped(
-        "仅代理 Antigravity / Herdr 相关进程，其余 MATCH,DIRECT",
-    )));
-    Ok((chosen, us_nodes))
+    send_event(tx, ctx, ProxyEvent::Running(true));
+    send_event(
+        tx,
+        ctx,
+        ProxyEvent::Log(timestamped(&format!("TUN 已启动，当前节点：{chosen}"))),
+    );
+    send_event(
+        tx,
+        ctx,
+        ProxyEvent::Log(timestamped(
+            "仅代理 Antigravity / Herdr 与自定义进程，其余 MATCH,DIRECT",
+        )),
+    );
+    Ok((chosen, all_nodes))
 }
 
-/// 优先选中当前/历史保存的美国节点，否则取第一个。
-fn pick_default_node(us_nodes: &[String], preferred: &str) -> String {
-    if !preferred.is_empty() && us_nodes.iter().any(|n| n == preferred) {
+/// 根据筛选开关过滤节点列表。
+fn filter_nodes(all_nodes: &[String], us_only: bool) -> Vec<String> {
+    if us_only {
+        all_nodes
+            .iter()
+            .filter(|n| engine::is_united_states(n))
+            .cloned()
+            .collect()
+    } else {
+        all_nodes.to_vec()
+    }
+}
+
+/// 优先选中当前/历史保存的节点，否则取第一个。
+fn pick_default_node(nodes: &[String], preferred: &str) -> String {
+    if !preferred.is_empty() && nodes.iter().any(|n| n == preferred) {
         return preferred.to_string();
     }
-    us_nodes.first().cloned().unwrap_or_default()
+    nodes.first().cloned().unwrap_or_default()
 }
 
-/// 给日志加上本地时分秒前缀（无额外时间库依赖）。
-fn timestamped(msg: &str) -> String {
+/// 给日志行加上本地时分秒前缀。
+fn timestamped(message: &str) -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
+
     let st = unsafe { GetLocalTime() };
-    format!("[{:02}:{:02}:{:02}] {msg}", st.wHour, st.wMinute, st.wSecond)
+    format!(
+        "[{:02}:{:02}:{:02}] {message}",
+        st.wHour, st.wMinute, st.wSecond
+    )
 }

@@ -1,8 +1,10 @@
 //! 用户配置：热键、自定义项目和使用记录。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -131,6 +133,9 @@ pub struct Config {
     /// 界面配色方案（默认晴空蓝）。
     #[serde(default)]
     pub color_scheme: ColorScheme,
+    /// 上次记忆的窗口尺寸 `[宽, 高]`（逻辑像素）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<[f32; 2]>,
     /// 用户添加的程序、文件夹和文件。
     #[serde(default)]
     pub items: Vec<Shortcut>,
@@ -142,6 +147,9 @@ pub struct Config {
     /// 旧版只保存文件夹。读取后迁移，保存时不再写出。
     #[serde(default, skip_serializing)]
     folders: Vec<LegacyFolder>,
+    /// 加载配置时遇到的非致命告警（如损坏备份提示），不持久化。
+    #[serde(skip)]
+    pub load_warning: Option<String>,
 }
 
 /// 程序、文件夹、文件各自保存的类别列表。
@@ -195,6 +203,13 @@ pub struct Shortcut {
     /// 类别子标签。为空时归入「未分类」。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    /// 是否置顶显示。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// 左侧导航对应的项目类型。
@@ -230,10 +245,12 @@ impl Default for Config {
             hotkey: DEFAULT_HOTKEY.to_string(),
             theme_mode: ThemeMode::default(),
             color_scheme: ColorScheme::default(),
+            window_size: None,
             items: Vec::new(),
             recents: Vec::new(),
             categories: CategoryLists::default(),
             folders: Vec::new(),
+            load_warning: None,
         }
     }
 }
@@ -250,21 +267,29 @@ impl ShortcutKind {
 }
 
 impl Config {
-    /// 读取配置，并把旧版文件夹迁移到统一列表。
+    /// 读取配置，并把旧版文件夹迁移到统一列表。解析失败时先自动备份损坏文件。
     pub fn load(path: &Path) -> Self {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "读取配置失败，使用默认配置");
-                return Self::default();
+                let mut cfg = Self::default();
+                cfg.load_warning = Some(format!("读取配置失败（{error}），已临时使用默认配置"));
+                return cfg;
             }
         };
         let mut config = match toml::from_str::<Self>(&text) {
             Ok(config) => config,
             Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "配置格式无效，使用默认配置");
-                return Self::default();
+                tracing::warn!(path = %path.display(), %error, "配置格式无效，已备份并使用默认配置");
+                let backup = backup_corrupt_file(path);
+                let mut cfg = Self::default();
+                cfg.load_warning = Some(match backup {
+                    Some(bak) => format!("原配置解析失败，已备份至 {}", bak.display()),
+                    None => "原配置解析失败，已临时使用默认配置".to_string(),
+                });
+                return cfg;
             }
         };
         let legacy = std::mem::take(&mut config.folders);
@@ -277,13 +302,13 @@ impl Config {
         config
     }
 
-    /// 保存配置。父目录不存在时一并创建。
+    /// 原子保存配置（先写临时文件再替换目标，避免中途断电或崩溃损坏原配置）。
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(path, text)
+        atomic_write_text(path, &text)
     }
 
     /// 添加项目。同路径已存在时只更新名称和类型。
@@ -331,6 +356,7 @@ impl Config {
             path,
             kind,
             category,
+            pinned: false,
         });
     }
 
@@ -513,9 +539,96 @@ impl Config {
         Ok(existing.name.clone())
     }
 
-    /// 返回指定类型的项目。
+    /// 切换指定路径项目的置顶状态，返回新状态。
+    pub fn toggle_pin(&mut self, path: &Path) -> Option<bool> {
+        let item = self
+            .items
+            .iter_mut()
+            .find(|item| paths_equal(&item.path, path))?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    /// 在同类型与同置顶分区内前移（delta < 0）或后移（delta > 0）快捷项顺序。
+    pub fn move_item(&mut self, path: &Path, kind: ShortcutKind, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(src_idx) = self
+            .items
+            .iter()
+            .position(|item| item.kind == kind && paths_equal(&item.path, path))
+        else {
+            return false;
+        };
+        let pinned = self.items[src_idx].pinned;
+        let peer_indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.kind == kind && item.pinned == pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = peer_indices.iter().position(|&i| i == src_idx) else {
+            return false;
+        };
+        let target_pos = if delta < 0 {
+            pos.checked_sub(delta.unsigned_abs())
+        } else {
+            pos.checked_add(delta as usize)
+                .filter(|&p| p < peer_indices.len())
+        };
+        let Some(target_pos) = target_pos else {
+            return false;
+        };
+        let dst_idx = peer_indices[target_pos];
+        self.items.swap(src_idx, dst_idx);
+        true
+    }
+
+    /// 修复快捷项的目标路径（保留显示名、分类和置顶状态）。
+    pub fn update_path(&mut self, old_path: &Path, new_path: PathBuf) -> Result<PathBuf, &'static str> {
+        let Some(idx) = self
+            .items
+            .iter()
+            .position(|item| paths_equal(&item.path, old_path))
+        else {
+            return Err("项目不存在");
+        };
+        let kind = self.items[idx].kind;
+        let resolved = if kind == ShortcutKind::App {
+            crate::core::launch::normalize_app_path(&new_path)
+        } else {
+            new_path
+        };
+        if !resolved.exists() {
+            return Err("目标路径不存在");
+        }
+        if self
+            .items
+            .iter()
+            .enumerate()
+            .any(|(i, item)| i != idx && paths_equal(&item.path, &resolved))
+        {
+            return Err("目标路径已在列表中");
+        }
+        self.items[idx].path = resolved.clone();
+        Ok(resolved)
+    }
+
+    /// 返回指定类型的项目（置顶项自动排在前面，各自保持原顺序）。
     pub fn of_kind(&self, kind: ShortcutKind) -> Vec<&Shortcut> {
-        self.items.iter().filter(|item| item.kind == kind).collect()
+        let mut pinned = Vec::new();
+        let mut regular = Vec::new();
+        for item in self.items.iter().filter(|item| item.kind == kind) {
+            if item.pinned {
+                pinned.push(item);
+            } else {
+                regular.push(item);
+            }
+        }
+        pinned.extend(regular);
+        pinned
     }
 
     /// 返回指定类型下已出现的非空类别列表（含已新建的空分类），保持创建与首次出现顺序。
@@ -558,8 +671,8 @@ pub fn paths_equal(a: &Path, b: &Path) -> bool {
     normalize_path_key(a) == normalize_path_key(b)
 }
 
-/// 生成用于相等比较的规范路径键。
-fn normalize_path_key(path: &Path) -> String {
+/// 生成用于相等比较与缓存索引的规范路径键。
+pub fn normalize_path_key(path: &Path) -> String {
     let mut s = path.to_string_lossy().replace('/', "\\");
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
         s = stripped.to_string();
@@ -568,6 +681,55 @@ fn normalize_path_key(path: &Path) -> String {
         s.pop();
     }
     s.to_lowercase()
+}
+
+/// 原子写入文本文件：先写入同目录临时文件并刷盘，再用替换语义落盘。
+fn atomic_write_text(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    replace_file_atomically(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        err
+    })
+}
+
+/// 使用 Windows `MoveFileExW` 原子替换目标文件，非 Windows 回退到 `fs::rename`。
+#[cfg(target_os = "windows")]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w = HSTRING::from(src.as_os_str());
+    let dst_w = HSTRING::from(dst.as_os_str());
+    unsafe { MoveFileExW(&src_w, &dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
+        .map_err(|e| std::io::Error::other(format!("MoveFileExW 失败：{e}")))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+/// 将损坏的配置文件备份到同目录，防止后续写入直接覆盖清空。
+fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = path.with_extension(format!("toml.corrupt.{ts}.bak"));
+    fs::copy(path, &backup).ok()?;
+    Some(backup)
 }
 
 /// 程序数据目录：固定使用 `%APPDATA%\QuickGrid`。
@@ -814,16 +976,69 @@ recents = []
             path: PathBuf::from(r"C:\Apps\Cursor\Cursor.exe"),
             kind: ShortcutKind::App,
             category: "AI 与开发".to_string(),
+            pinned: false,
         });
         config.items.push(Shortcut {
             name: "Cursor 重复".to_string(),
             path: PathBuf::from(r"c:\apps\cursor\cursor.exe"),
             kind: ShortcutKind::App,
             category: "其他".to_string(),
+            pinned: false,
         });
         assert!(config.normalize_app_shortcuts());
         assert_eq!(config.items.len(), 1);
         assert_eq!(config.items[0].name, "Cursor");
         assert_eq!(config.items[0].category, "AI 与开发");
+    }
+
+    #[test]
+    fn pin_and_move_item_orders_correctly() {
+        let mut config = Config::default();
+        config.items.push(Shortcut {
+            name: "A".into(),
+            path: PathBuf::from(r"C:\A.exe"),
+            kind: ShortcutKind::App,
+            category: String::new(),
+            pinned: false,
+        });
+        config.items.push(Shortcut {
+            name: "B".into(),
+            path: PathBuf::from(r"C:\B.exe"),
+            kind: ShortcutKind::App,
+            category: String::new(),
+            pinned: false,
+        });
+        config.items.push(Shortcut {
+            name: "C".into(),
+            path: PathBuf::from(r"C:\C.exe"),
+            kind: ShortcutKind::App,
+            category: String::new(),
+            pinned: false,
+        });
+        assert!(config.move_item(Path::new(r"C:\C.exe"), ShortcutKind::App, -1));
+        let names: Vec<_> = config.of_kind(ShortcutKind::App).iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "C", "B"]);
+
+        assert_eq!(config.toggle_pin(Path::new(r"C:\B.exe")), Some(true));
+        let names: Vec<_> = config.of_kind(ShortcutKind::App).iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["B", "A", "C"]);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_on_load() {
+        let root = std::env::temp_dir().join(format!("quickgrid_corrupt_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(FILE_NAME);
+        fs::write(&path, "not valid toml = [[[").unwrap();
+
+        let loaded = Config::load(&path);
+        assert!(loaded.load_warning.is_some());
+        let has_bak = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_bak);
+        let _ = fs::remove_dir_all(&root);
     }
 }

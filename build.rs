@@ -54,6 +54,7 @@ fn embed_proxy_core(manifest_dir: &Path) {
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("构建脚本应拿到 OUT_DIR"));
+    let mut fingerprint = String::new();
     match source {
         CoreSource::Raw(core_dir) => {
             for name in CORE_FILES {
@@ -62,6 +63,9 @@ fn embed_proxy_core(manifest_dir: &Path) {
                 let dst = out_dir.join(format!("{name}.gz"));
                 compress_if_changed(&src, &dst)
                     .unwrap_or_else(|e| panic!("压缩内嵌内核文件 {} 失败：{e}", src.display()));
+                let hash = fnv1a_file(&dst)
+                    .unwrap_or_else(|e| panic!("计算内核指纹 {} 失败：{e}", dst.display()));
+                fingerprint.push_str(&format!("{name}:{hash:016x};"));
             }
         }
         CoreSource::Precompressed(core_dir) => {
@@ -71,10 +75,33 @@ fn embed_proxy_core(manifest_dir: &Path) {
                 let dst = out_dir.join(format!("{name}.gz"));
                 copy_if_changed(&src, &dst)
                     .unwrap_or_else(|e| panic!("复制预压缩内核文件 {} 失败：{e}", src.display()));
+                let hash = fnv1a_file(&dst)
+                    .unwrap_or_else(|e| panic!("计算内核指纹 {} 失败：{e}", dst.display()));
+                fingerprint.push_str(&format!("{name}:{hash:016x};"));
             }
         }
     }
+    println!("cargo:rustc-env=QUICKGRID_EMBEDDED_CORE_FINGERPRINT={fingerprint}");
     println!("cargo:rustc-cfg=embedded_proxy_core");
+}
+
+/// 计算文件的 64 位 FNV-1a 指纹，用于运行时检测内嵌内核是否升级。
+fn fnv1a_file(path: &Path) -> io::Result<u64> {
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok(hash)
 }
 
 /// 按优先级查找内核源：QUICKGRID_CORE_DIR > 仓库 assets/core（原始文件优先于 .gz） > %APPDATA%\QuickGrid\proxy\core。
